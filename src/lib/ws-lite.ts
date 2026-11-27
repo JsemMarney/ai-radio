@@ -73,6 +73,7 @@ export class WsConnection {
     payload.writeUInt16BE(code);
     this.socket.write(Buffer.concat([this.header(0x8, 2), payload]));
     this.socket.end();
+    this.buffer = Buffer.alloc(0);
     this.finish();
   }
 
@@ -93,9 +94,11 @@ export class WsConnection {
   }
 
   private onData(chunk: Buffer): void {
+    // Po close() (1002/1009/close rámec) socket ještě může číst — nic už nedoručovat.
+    if (this.closed) return;
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
 
-    while (this.buffer.length >= 2) {
+    while (this.buffer.length >= 2 && !this.closed) {
       const b0 = this.buffer[0]!;
       const b1 = this.buffer[1]!;
       const opcode = b0 & 0x0f;

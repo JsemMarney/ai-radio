@@ -1,28 +1,44 @@
 import { brokerAuthHeaders } from "@/lib/broker-auth";
+import { currentStationId, stationBrokerUrl, stationStreamPort } from "@/lib/stations";
 
-export function getBrokerUrl(): string {
-  return process.env.RADIO_BROKER_URL ?? "http://127.0.0.1:8788";
+let warnedRemote = false;
+
+/**
+ * Adresa broadcasteru stanice (bez parametru = aktuální stanice požadavku / procesu).
+ * Výchozí stanice: RADIO_BROKER_URL (výchozí http://127.0.0.1:8788) jako dřív;
+ * další stanice: RADIO_BROKER_URL_<ID> nebo http://127.0.0.1:<streamPort ze stations.json>.
+ */
+export function getBrokerUrl(stationId: string = currentStationId()): string {
+  const url = stationBrokerUrl(stationId);
+  // Bearer tajemství brokeru jde v hlavičce — přes nešifrované spojení mimo tento stroj ne.
+  if (!warnedRemote && /^http:\/\//i.test(url) && !/^http:\/\/(127\.\d+\.\d+\.\d+|localhost|\[::1\])(:|\/|$)/i.test(url)) {
+    warnedRemote = true;
+    console.warn("[radio-broker] RADIO_BROKER_URL míří mimo localhost přes http — tajemství brokeru jde nešifrovaně. Použij https nebo tunel.");
+  }
+  return url;
 }
 
-export function getStreamPort(): number {
-  const raw = process.env.RADIO_STREAM_PORT ?? "8788";
-  const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : 8788;
+/** Port broadcasteru stanice (výchozí stanice: RADIO_STREAM_PORT, výchozí 8788). */
+export function getStreamPort(stationId: string = currentStationId()): number {
+  return stationStreamPort(stationId);
 }
 
 export type BrokerFetchInit = RequestInit & {
   /** Timeout v ms. 0 = bez limitu (stream/SSE). Výchozí 8 s pro krátké API. */
   timeoutMs?: number;
+  /** Stanice (výchozí = aktuální z kontextu požadavku). */
+  station?: string;
 };
 
 export async function brokerFetch(
   path: string,
   init?: BrokerFetchInit,
 ): Promise<Response> {
-  const url = `${getBrokerUrl()}${path}`;
-  const { timeoutMs: timeoutOverride, ...fetchInit } = init ?? {};
+  const { timeoutMs: timeoutOverride, station: stationOverride, ...fetchInit } = init ?? {};
+  const station = stationOverride ?? currentStationId();
+  const url = `${getBrokerUrl(station)}${path}`;
   const headers = new Headers(fetchInit.headers);
-  for (const [key, value] of Object.entries(brokerAuthHeaders())) {
+  for (const [key, value] of Object.entries(brokerAuthHeaders(station))) {
     headers.set(key, value);
   }
 

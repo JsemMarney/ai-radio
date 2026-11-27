@@ -1,5 +1,7 @@
 import { brokerFetch } from "@/lib/radio-broker";
 import { createLimiter, listenerKeys } from "@/lib/listener-keys";
+import { readBodyCapped } from "@/lib/fivem-report";
+import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -7,10 +9,13 @@ export const dynamic = "force-dynamic";
 /** Hrubá brzda proti zahlcení — jeden tip na posluchače hlídá vysílač. */
 const limited = createLimiter(8);
 
-export async function POST(request: Request) {
+async function handlePOST(request: Request) {
   let body: { id?: unknown; name?: unknown; year?: unknown; answer?: unknown; client?: unknown };
+  const raw = await readBodyCapped(request, 16 * 1024).catch(() => null);
+  if (raw === null) return Response.json({ ok: false, error: "Moc velký požadavek." }, { status: 413 });
   try {
-    body = (await request.json()) as typeof body;
+    const parsed: unknown = JSON.parse(raw);
+    body = parsed && typeof parsed === "object" ? (parsed as typeof body) : {};
   } catch {
     return Response.json({ ok: false, error: "Neplatný JSON." }, { status: 400 });
   }
@@ -30,3 +35,6 @@ export async function POST(request: Request) {
   };
   return Response.json(data, { status: res.ok ? 200 : res.status });
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const POST = withStation(handlePOST);

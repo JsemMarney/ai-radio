@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
+import { prunePreviewDir } from "@/lib/prune";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -21,13 +23,31 @@ import {
   probeDuration,
   resolveFfmpeg,
 } from "@/lib/ffmpeg";
-import { c, formatDuration, radioLog } from "@/lib/radio-log";
+import { c, dec, radioLog, radioLogBlock, radioLogMore } from "@/lib/radio-log";
+import {
+  envOn,
+  healthLines,
+  kindLabel,
+  listenerRecordLine,
+  listenersLine,
+  nextLine,
+  startupBlock,
+  tempoPctText,
+  trackLine,
+  transitionText,
+  type StartupInfo,
+  type TransitionInfo,
+} from "@/lib/console-report";
+import { getBackupConfig, getLastBackup } from "@/lib/backup-scheduler";
 import { ListenerStats, type ListenerStatsSummary } from "@/lib/listener-stats";
 import {
   AiDj,
+  CHAT_SHIFT_QUIET_MIN,
   czechTime,
   isNightHour,
   pickFocus,
+  spokenArtist,
+  spokenTitle,
   type AiDjFocus,
   type AiDjState,
   type DjContext,
@@ -54,36 +74,67 @@ import {
   type ScheduleEntry,
 } from "@/lib/scheduler";
 import {
-  getDownloadsDir,
+  getDataDir,
   getTrack,
+  libraryLeasePath,
   listTracks,
+  listTracksWithAudio,
+  readTrackInfo,
   trackMatchKey,
 } from "@/lib/library";
+import { tryLease } from "@/lib/file-lock";
+import { currentStationId } from "@/lib/stations";
+import { stationMembership } from "@/lib/station-library";
+import {
+  airplayExclusions,
+  airplayUntil,
+  blockedByOtherStations,
+  isAirplayGuardEnabled,
+  publishAirplay,
+  readOtherAirplay,
+  type AirplayEntry,
+} from "@/lib/station-airplay";
 import {
   getMixAnalysis,
   loudnessGain,
   planTransition,
+  planBeatMix,
+  scaleAnalysis,
   type MixAnalysis,
 } from "@/lib/mix-analysis";
 import { MicInput } from "@/lib/mic-input";
 import {
   cleanupVoiceNotes,
+  removeVoiceNote,
   saveVoiceNote,
   voiceNotePath,
+  VoiceNoteError,
 } from "@/lib/voice-notes";
-import { listBedOptions, resolveBedPath, type BedOption } from "@/lib/talk-bed";
+import { listMessageIdsStrict } from "@/lib/messages";
+import { listBedOptions, pickVoiceBedPath, resolveBedPath, type BedOption } from "@/lib/talk-bed";
+import { BassSwap } from "@/lib/bass-swap";
+import { ENERGY_VERSION } from "@/lib/energy";
+import { EchoOut, FilterSweep, echoDelaySec } from "@/lib/tail-fx";
+import { keyClash } from "@/lib/tempo";
 import { PcmDeck, SAMPLE_RATE } from "@/lib/pcm-deck";
 import {
   buildProgramSchedule,
   sliceScheduleForDisplay,
 } from "@/lib/program-schedule";
 import {
+  explainRotationPick,
   fillRotationQueue,
   getCatalog,
+  getCatalogStats,
+  invalidateTrackCache,
+  isCatalogFromSnapshot,
   QUEUE_DISPLAY_SIZE,
   QUEUE_TARGET_SIZE,
   type CatalogEntry,
 } from "@/lib/radio-playlist";
+import { buildQueueSnapshot, isSnapshotEnabled, readQueueSnapshot, SnapshotWriter } from "@/lib/queue-snapshot";
+import { checkTrackHealth, healthSummary, setHealthOverride } from "@/lib/track-health";
+import { getWatchdogConfig, type WatchdogIssueKind, type WatchdogProbe, type WatchdogTarget } from "@/lib/watchdog";
 import {
   setBroadcasting,
   updateNowPlaying,
@@ -93,7 +144,7 @@ import {
   type TrackPlayStats,
 } from "@/lib/radio-state";
 import { ensureBroadcastFile } from "@/lib/remaster";
-import { censor, cleanInput, containsLink } from "@/lib/profanity";
+import { censor, cleanInput, containsLink, isAirSafe } from "@/lib/profanity";
 import { artistGuessMatches } from "@/lib/quiz-match";
 import {
   Activities,
@@ -114,7 +165,11 @@ import {
   getAacBitrateKbps,
   isAacEnabled,
   isAacLowEnabled,
+  isAacHiEnabled,
+  getAacHiBitrateKbps,
   getAacLowBitrateKbps,
+  getLazyEncoderIdleMs,
+  isLazyEncodersEnabled,
   StreamEncoder,
   type StreamFormat,
 } from "@/lib/stream-encoder";
@@ -214,7 +269,7 @@ export type RadioStatus = {
   midsongMaxTracks: number;
   requestsEnabled: boolean;
   requestsPending: number;
-  formats: { mp3: number; aac: number | null; lo?: number | null };
+  formats: { mp3: number; aac: number | null; lo?: number | null; hi?: number | null };
   /** Moderátor je ve vysílání s mikrofonem. */
   micLive: boolean;
   /** Přání čekající na schválení moderátorem. */
@@ -239,16 +294,77 @@ type BroadcastSink = (chunk: Uint8Array) => void;
 
 type Subscriber = {
   enqueue: (chunk: Uint8Array) => void;
+  /** Přímý zápis bez kontroly pomalého klienta (burst při připojení). */
+  push: (chunk: Uint8Array) => void;
   close: () => void;
 };
 
 type Output = {
+  format: StreamFormat;
   encoder: StreamEncoder;
   subscribers: Set<Subscriber>;
   burst: Buffer[];
   burstBytes: number;
   bytesPerSec: number;
+  /** Kdy enkodér naposledy poslal data (ms) — pro hlídač vysílání. */
+  lastBytesAt: number;
+  /** Líný výstup: enkodér běží jen když má posluchače (+ dobíhá RADIO_LAZY_ENCODER_IDLE_SEC). */
+  lazy: boolean;
+  /** Enkodér běží (u nelíného vždy true). */
+  running: boolean;
+  /** Líný enkodér právě nastartoval a kóduje předplněné PCM — noví posluchači čekají v `pending`. */
+  warming: boolean;
+  /** Kolik bajtů v burstu stačí, aby se čekající posluchači pustili. */
+  warmBytes: number;
+  /** Čekající posluchači → kolik sekund burstu chtějí. */
+  pending: Map<Subscriber, number>;
+  warmTimer: ReturnType<typeof setTimeout> | null;
+  idleTimer: ReturnType<typeof setTimeout> | null;
 };
+
+/** Kolik vteřin posledního mixu (PCM) se drží pro předplnění líného enkodéru (pod limitem fronty enkodéru 30 s). */
+const LAZY_PREFILL_SEC = 20;
+/** Nejdéle tak dlouho čeká první posluchač na zahřátí líného enkodéru, pak dostane, co je. */
+const LAZY_WARM_MAX_MS = 3000;
+/** Max. skladeb k doplnění analýzy na jeden start skladby (2 vCPU — vysílání má přednost). */
+const TEMPO_SCAN_PER_TRACK = 2;
+/** Prodleva skenu po startu skladby — AI vstup / hlasovka na začátku skladby se tak stihne rozjet a sken ji uvidí. */
+const TEMPO_SCAN_DELAY_MS = 15_000;
+
+let lowPrioFfmpeg: { base: string; path: Promise<string> } | null = null;
+
+/**
+ * ffmpeg s nízkou prioritou pro analýzy na pozadí. Linux/macOS: wrapper skript přes `nice -n 10`
+ * (exec → stejné PID, kill funguje). Windows / bez `nice` / nefunkční wrapper → obyčejný ffmpeg.
+ * RADIO_ANALYSIS_NICE=0 vypne.
+ */
+function lowPriorityFfmpeg(ffmpeg: string): Promise<string> {
+  if (lowPrioFfmpeg?.base === ffmpeg) return lowPrioFfmpeg.path;
+  const resolved = (async (): Promise<string> => {
+    if (process.platform === "win32" || process.env.RADIO_ANALYSIS_NICE === "0") return ffmpeg;
+    const nice = ["/usr/bin/nice", "/bin/nice"].find((p) => existsSync(p));
+    if (!nice) return ffmpeg;
+    try {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "ai-radio-nice-"));
+      const script = path.join(dir, "ffmpeg-nice");
+      const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+      await writeFile(script, `#!/bin/sh\nexec ${q(nice)} -n 10 ${q(ffmpeg)} "$@"\n`, { mode: 0o755 });
+      await chmod(script, 0o755);
+      // Ověřit, že jde spustit (tmp může být noexec) — jinak zpět na obyčejný ffmpeg.
+      await execFileAsync(script, ["-hide_banner", "-version"], { timeout: 10_000 });
+      return script;
+    } catch {
+      return ffmpeg;
+    }
+  })();
+  lowPrioFfmpeg = { base: ffmpeg, path: resolved };
+  return resolved;
+}
+
+/** Výstupní vzorek nad touto úrovní (~ −60 dBFS) = ve vysílání je slyšet zvuk (hlídač). */
+const AUDIBLE_PEAK = 33;
+/** Příprava další skladby visí déle než toto → hlídač ji zahodí a začne znovu. */
+const PREPARE_STUCK_MS = 45_000;
 
 type TrackSource = "rotation" | "request" | "studio";
 
@@ -259,6 +375,18 @@ type PreparedStinger = {
   gain: number;
   /** Doznívání jinglu (s) — skladba nastoupí už pod ním, ne až po tichu. */
   tailSec?: number;
+};
+
+/** Delší AI vstup na podkresu: hlas se načítá → hraje → hotovo (pak jingle a skladba). */
+type TalkState = {
+  /** Délka vstupu (s). */
+  clipSec: number;
+  stage: "loading" | "playing" | "done";
+  /** Mixer frame, kdy vstup začal (pojistka na načítání hlasu). */
+  since: number;
+  /** Mixer frame, kdy začal znít hlas. */
+  clipStart: number;
+  jingle: PreparedStinger;
 };
 
 type PreparedTrack = {
@@ -274,10 +402,13 @@ type PreparedTrack = {
   gain: number;
   /** Přeskočené úvodní ticho (s) — skladba nastoupí rovnou zvukem. */
   leadSec?: number;
+  /** Sladění tempa: o kolik % je skladba rychlejší (+) / pomalejší (−) než originál (pro řádek v konzoli). */
+  tempoPct?: number;
 };
 
 type Voice = {
-  kind: "track" | "stinger" | "bed";
+  /** talk = tichý podkres pod delším vstupem AI moderátora (po něm jingle a skladba). */
+  kind: "track" | "stinger" | "bed" | "talk";
   uuid: string | null;
   meta: RadioNowPlaying | null;
   path: string;
@@ -296,13 +427,24 @@ type Voice = {
   filler?: boolean;
   /** U jinglu: kolik sekund před koncem smí nastoupit skladba. */
   tailSec?: number;
+  /** Bass-swap v přechodu (basy jen z jedné skladby). */
+  bass?: BassSwap | null;
+  /** Lowpass sweep na dojezdu (přechod „hard-end“). */
+  sweep?: FilterSweep | null;
+  /** Ozvěna posledních úderů (přechod „hard-end“); hlas se kvůli ní drží při životě. */
+  echo?: EchoOut | null;
 };
+
+const KEY_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "H"];
+const keyLabel = (k: { pc: number; minor: boolean }) => `${KEY_NAMES[k.pc]}${k.minor ? "m" : ""}`;
 
 /** Mixer krok — ~23 ms. */
 const BLOCK_FRAMES = 1024;
 /** O kolik je mixer napřed před reálným časem (rezerva na jitter timeru). */
 const LEAD_SEC = 0.2;
 const HISTORY_LIMIT = 500;
+/** Přechodně nepřehratelnou skladbu rotace zkusí znovu nejdřív za 30 min. */
+const RETRY_LATER_MS = 30 * 60_000;
 const REQUEST_COOLDOWN = 8;
 const MAX_PENDING_REQUESTS = 30;
 const REQUEST_LOG_LIMIT = 200;
@@ -324,6 +466,30 @@ const DUCK_RELEASE_SEC = 0.9;
 
 /** Po kolika sekundách ticha pustit záložní jingle. */
 const FALLBACK_AFTER_SEC = 3;
+
+/**
+ * Delší vstup AI moderátora (> RADIO_VOICE_BED_MIN_SEC, výchozí 5 s): hlas na tichém podkresu,
+ * po něm jingle a teprve pak skladba. Výchozí je vypnuto; RADIO_VOICE_BED=1 zapne.
+ */
+function voiceBedOn(): boolean {
+  return process.env.RADIO_VOICE_BED?.trim() === "1";
+}
+function voiceBedMinSec(): number {
+  const raw = Number(process.env.RADIO_VOICE_BED_MIN_SEC ?? 5);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 5;
+}
+/** Výsledná hlasitost podkresu pod hlasem vůči hudbě (dB, po ztlumení duckingem). RADIO_VOICE_BED_DB. */
+function voiceBedDb(): number {
+  const raw = Number(process.env.RADIO_VOICE_BED_DB ?? -24);
+  return Number.isFinite(raw) ? Math.min(-12, Math.max(-40, raw)) : -24;
+}
+const VOICE_BED_FADE_IN_SEC = 0.4;
+const VOICE_BED_FADE_OUT_SEC = 0.6;
+/** Kolik sekund před koncem skladby začne hlas (dohrávající skladba doběhne pod ním). */
+const TALK_LEAD_SEC = 1.2;
+const TALK_LEAD_MAX_SEC = 2.5;
+/** Od kolika sekund před koncem skladby se rozhoduje (delší než nejdelší přechod, ať ho nepředběhne). */
+const TALK_DECIDE_SEC = 20;
 
 /**
  * Kolik sekund zvuku dostane posluchač hned po připojení. Přehrávač pak hraje
@@ -384,8 +550,31 @@ function toPublic(entry: CatalogEntry, requested = false): RadioNowPlaying {
 /** Kolik minut před předávkou směny AI mlčí (běžné vstupy, zprávy). */
 const HANDOVER_QUIET_MIN = 15;
 
-export class RadioEngine {
+/** Zprávy v celou jen každou N-tou hodinu (AI_DJ_NEWS_EVERY_H, výchozí 3). */
+function newsEveryH(): number {
+  return Math.max(1, Number(process.env.AI_DJ_NEWS_EVERY_H ?? 3) || 3);
+}
+
+export class RadioEngine implements WatchdogTarget {
   private outputs = new Map<StreamFormat, Output>();
+  /** Hlídač vysílání: kdy byl ve výstupu zvuk, kdy hrál program, kdy engine nastartoval. */
+  private lastAudibleAt = 0;
+  private lastProgramAt = 0;
+  /**
+   * Knihovna stanice je prázdná (nová stanice, čeká na první import) — záložní jingle je pak
+   * očekávaný stav: hlídač nerestartuje, alert ani varování se neopakují.
+   */
+  private libraryEmpty = false;
+  private libraryEmptyLoggedAt = 0;
+  private broadcastStartedAt = 0;
+  private wdDeck: PcmDeck | null = null;
+  private wdUnderruns = 0;
+  /** Dekodér hrající skladby od minulé sondy podtekl (nedodává data). */
+  private wdMainStalled = false;
+  private prepareGen = 0;
+  private preparingStartedAt = 0;
+  /** Záchranná fronta na disku (queue-snapshot.ts). */
+  private snapshotWriter = new SnapshotWriter(() => this.buildSnapshot());
   private sinks = new Set<BroadcastSink>();
   private ffmpegPath: string | null = null;
   private pumpTimer: ReturnType<typeof setInterval> | null = null;
@@ -402,8 +591,26 @@ export class RadioEngine {
   /** Předem vylosované další rozestupy AI vstupů — fronta ve studiu ukazuje přesný plán. */
   private djPlan: number[] = [];
   private djRound = 0;
-  private djClip: { id: string; forUuid: string; outroSec?: number } | null =
-    null;
+  private djClip: {
+    id: string;
+    forUuid: string;
+    outroSec?: number;
+    /** Délka namluveného vstupu (s) — delší dostane podkres a po něm jingle. */
+    durationSec?: number;
+  } | null = null;
+  /** Připravený podkres + jingle pro delší AI vstup (hlas → jingle → skladba). */
+  private talkKit: { bed: PreparedStinger | null; jingle: PreparedStinger | null } = {
+    bed: null,
+    jingle: null,
+  };
+  private talkKitPreparing = false;
+  private talkKitFailedAt = 0;
+  /** Právě běžící vstup na podkresu. */
+  private talk: TalkState | null = null;
+  /** Vstup, u kterého už padlo „bez podkresu“ (zalogováno jednou, dál starý průběh). */
+  private talkSkipId: string | null = null;
+  /** Vstup už zazněl přes konec předchozí skladby (clip je pryč) — kvíz u téhle skladby se má otevřít. */
+  private djAiredEarlyFor: string | null = null;
   /** Kvíz: otázka zazní na začátku písničky, tipy z webu během ní, odpověď hned po ní. */
   private quiz: QuizRound | null = null;
   private lastQuizAt = 0;
@@ -413,6 +620,10 @@ export class RadioEngine {
   readonly push = new WebPush();
   /** Hodina, ve které už zazněly zprávy v celou („2026-11-06 20“). */
   private djHourlyKey: string | null = null;
+  /** Kdy naposled zazněly zprávy (běžné i v celou) — aby nešly dvoje za sebou. */
+  private lastNewsAt = 0;
+  /** Kdy naposled zazněl sport (nejdřív zase za 90 min). */
+  private lastSportAt = 0;
   /** Od kdy čeká předávka směny, než bude moct AI mluvit. */
   private shiftPendingSince: number | null = null;
   private handoverRetries = 0;
@@ -446,10 +657,18 @@ export class RadioEngine {
   private bedChoice = "builtin";
   private bedLevelDb = -10;
   private bedPrepared: PreparedStinger | null = null;
-  private bedPreparing = false;
+  /** Rozběhnutá příprava podkresu (souběžná volání čekají na ni). */
+  private bedPreparing: Promise<void> | null = null;
   private brokenInfo: Record<string, BrokenTrackInfo> = {};
   /** Skladby, které nejde přehrát — rotace je přeskočí až do restartu. */
   private broken = new Set<string>();
+  /** Přechodně nepřehratelné (dekodér nenaběhl, sonda selhala) — rotace je přeskočí jen do uvedeného času. */
+  private retryLater = new Map<string, number>();
+  /** Časovače na pozadí ze start() (žánry, úklid hlasovek) — stop() je ruší. */
+  private bgTimers: ReturnType<typeof setTimeout>[] = [];
+  /** Chyby v časovači mixeru (místo pádu procesu ticho, log jen občas). */
+  private pumpErrors = 0;
+  private pumpErrorLoggedAt = 0;
 
   private announceTimers = new Set<ReturnType<typeof setTimeout>>();
   private mixedSegment: PlaybackSegment = "song";
@@ -492,8 +711,14 @@ export class RadioEngine {
   private moderator: string | null = null;
   /** Kdy moderátor naposledy mluvil nebo se přihlásil jménem (0 = od startu ne). */
   private hostActiveAt = 0;
-  /** Popis přechodu do řádku další skladby v konzoli. */
-  private transitionNote: string | null = null;
+  /** Konzole: posluchači (poslední zalogovaná hodnota a čas), špička dne, podtečení dekodéru, zdraví. */
+  private logListeners = 0;
+  private logListenersAt = 0;
+  private logPeak: { date: string; n: number } = { date: "", n: 0 };
+  private logUnderruns = 0;
+  private logUnderrunDeck: PcmDeck | null = null;
+  private logUnderrunBase = 0;
+  private logHealthAt = 0;
   /** Přímý odposlech pro studio (mono PCM bez mikrofonu — moderátor se neslyší s ozvěnou). */
   private monitors = new Set<(pcm: Int16Array) => void>();
   private tickerMessages: string[] = [];
@@ -525,7 +750,7 @@ export class RadioEngine {
 
   get listenerCount(): number {
     let n = 0;
-    for (const out of this.outputs.values()) n += out.subscribers.size;
+    for (const out of this.outputs.values()) n += out.subscribers.size + out.pending.size;
     return n;
   }
 
@@ -558,17 +783,25 @@ export class RadioEngine {
     return q && q.kind === "artist" && q.phase !== "revealed" ? q.forUuid : null;
   }
 
-  private masked<T extends { uuid: string; artist: string; thumbnail?: string | null; album?: string | null }>(
+  /** Kvíz na rok běží → skladba, jejíž rok se nesmí prozradit (stav ani knihovna). */
+  private hiddenYearUuid(): string | null {
+    const q = this.quiz;
+    return q && q.kind === "year" && q.phase !== "revealed" ? q.forUuid : null;
+  }
+
+  private masked<T extends { uuid: string; artist: string; thumbnail?: string | null; album?: string | null; year?: string | null }>(
     t: T,
   ): T {
     const hide = this.hiddenArtistUuid();
     // Obal často nese jméno interpreta → taky pryč (přehrávač ukáže logo).
-    return hide && t.uuid === hide ? { ...t, artist: QUIZ_HIDDEN, thumbnail: null, album: null } : t;
+    if (hide && t.uuid === hide) return { ...t, artist: QUIZ_HIDDEN, thumbnail: null, album: null };
+    if (t.year && t.uuid === this.hiddenYearUuid()) return { ...t, year: null };
+    return t;
   }
 
   getStatus(): RadioStatus {
     const st = this.rawStatus();
-    if (!this.hiddenArtistUuid()) return st;
+    if (!this.hiddenArtistUuid() && !this.hiddenYearUuid()) return st;
     return {
       ...st,
       nowPlaying: st.nowPlaying && this.masked(st.nowPlaying),
@@ -617,6 +850,7 @@ export class RadioEngine {
         mp3: Math.floor(getStreamBitrate() / 1000),
         aac: this.outputs.has("aac") ? getAacBitrateKbps() : null,
         lo: this.outputs.has("aac-lo") ? getAacLowBitrateKbps() : null,
+        hi: this.outputs.has("aac-hi") ? getAacHiBitrateKbps() : null,
       },
     };
   }
@@ -669,11 +903,32 @@ export class RadioEngine {
 
     void this.refreshProgramCache()
       .catch(() => {})
-      .then(() => this.onStatusChange?.(this.getStatus()));
+      .then(() => this.onStatusChange?.(this.getStatus()))
+      // Chyba v posluchači stavu nesmí skončit jako unhandled rejection (shodí proces).
+      .catch((err: unknown) => console.warn("[radio] Rozeslání stavu selhalo:", err));
   }
 
+  /** Škrcení rozesílání počtu posluchačů — max. 1× za sekundu a jen při změně počtu. */
+  private listenersEmitTimer: ReturnType<typeof setTimeout> | null = null;
+  private listenersEmittedAt = 0;
+  private listenersEmittedCount = -1;
+
   private emitListeners(): void {
-    this.onStatusChange?.(this.getStatus());
+    if (this.listenersEmitTimer) return;
+    const wait = Math.max(0, this.listenersEmittedAt + 1000 - Date.now());
+    this.listenersEmitTimer = setTimeout(() => {
+      this.listenersEmitTimer = null;
+      const n = this.listenerCount;
+      if (n === this.listenersEmittedCount) return;
+      this.listenersEmittedAt = Date.now();
+      this.listenersEmittedCount = n;
+      try {
+        this.onStatusChange?.(this.getStatus());
+      } catch (err) {
+        console.warn("[radio] Rozeslání počtu posluchačů selhalo:", err);
+      }
+    }, wait);
+    this.listenersEmitTimer.unref?.();
   }
 
   /**
@@ -681,7 +936,10 @@ export class RadioEngine {
    * takže změny "právě hraje" posíláme o stejnou dobu později.
    */
   private announce(fn: () => void | Promise<void>): void {
-    const delay = getBurstSec() * 1000 + LEAD_SEC * 1000 + 300;
+    // Text a obálka nesmí zaostávat za zvukem: o ANNOUNCE_TRIM_SEC dřív než plná zásoba přehrávače
+    // (přehrávač po přepnutí kvality má zásobu menší, takže plné zpoždění se pak jevilo jako pozdní titulek).
+    const trim = Math.max(0, Number(process.env.RADIO_ANNOUNCE_TRIM_SEC ?? 3) || 0);
+    const delay = Math.max(1000, (getBurstSec() - trim) * 1000 + LEAD_SEC * 1000 + 300);
     const timer = setTimeout(() => {
       this.announceTimers.delete(timer);
       void Promise.resolve(fn()).catch((err: unknown) =>
@@ -689,6 +947,11 @@ export class RadioEngine {
       );
     }, delay);
     this.announceTimers.add(timer);
+  }
+
+  getIcyArt(): string {
+    const t = this.nowPlaying?.thumbnail;
+    return typeof t === "string" ? t : "";
   }
 
   getIcyTitle(): string {
@@ -712,7 +975,7 @@ export class RadioEngine {
   ): ReadableStream<Uint8Array> {
     const out =
       this.outputs.get(format) ??
-      (format === "aac-lo" ? this.outputs.get("aac") : undefined) ??
+      (format === "aac-lo" || format === "aac-hi" ? this.outputs.get("aac") : undefined) ??
       this.outputs.get("mp3");
     let subscriber!: Subscriber;
 
@@ -737,6 +1000,14 @@ export class RadioEngine {
                 this.unsubscribe(subscriber);
               }
             },
+            push: (chunk) => {
+              if (closed) return;
+              try {
+                controller.enqueue(chunk);
+              } catch {
+                this.unsubscribe(subscriber);
+              }
+            },
             close: () => {
               if (closed) return;
               closed = true;
@@ -751,19 +1022,16 @@ export class RadioEngine {
             subscriber.close();
             return;
           }
-          // Burst-on-connect: pár sekund z bufferu → přehrávání startuje hned
-          // a přehrávač má zásobu na krátké výpadky signálu.
-          const want = Math.max(0, Math.min(burstSec, RING_SEC)) * out.bytesPerSec;
-          let from = out.burst.length;
-          let bytes = 0;
-          while (from > 0 && bytes < want) {
-            from -= 1;
-            bytes += out.burst[from]!.length;
+          // Líný výstup: posluchač ruší odpočet vypnutí, případně enkodér probudí.
+          this.cancelIdle(out);
+          if (out.lazy && !out.running) this.wakeOutput(out);
+          if (out.warming) {
+            // Enkodér ještě dohání předplněné PCM — posluchač počká (spojení otevřené, žádná chyba),
+            // burst dostane, až ho bude dost (nejdéle LAZY_WARM_MAX_MS).
+            out.pending.set(subscriber, burstSec);
+          } else {
+            this.attachSubscriber(out, subscriber, burstSec);
           }
-          for (let i = from; i < out.burst.length; i++) {
-            controller.enqueue(new Uint8Array(out.burst[i]!));
-          }
-          out.subscribers.add(subscriber);
           this.emitListeners();
         },
         cancel: () => {
@@ -777,7 +1045,122 @@ export class RadioEngine {
   private unsubscribe(subscriber: Subscriber): void {
     subscriber.close();
     for (const out of this.outputs.values()) {
-      if (out.subscribers.delete(subscriber)) this.emitListeners();
+      const a = out.subscribers.delete(subscriber);
+      const b = out.pending.delete(subscriber);
+      if (a || b) {
+        this.emitListeners();
+        this.scheduleIdle(out);
+      }
+    }
+  }
+
+  /** Burst-on-connect + zařazení mezi živé posluchače. */
+  private attachSubscriber(out: Output, subscriber: Subscriber, burstSec: number): void {
+    // Pár sekund z bufferu → přehrávání startuje hned a přehrávač má zásobu na krátké výpadky signálu.
+    const want = Math.max(0, Math.min(burstSec, RING_SEC)) * out.bytesPerSec;
+    let from = out.burst.length;
+    let bytes = 0;
+    while (from > 0 && bytes < want) {
+      from -= 1;
+      bytes += out.burst[from]!.length;
+    }
+    for (let i = from; i < out.burst.length; i++) {
+      subscriber.push(new Uint8Array(out.burst[i]!));
+    }
+    out.subscribers.add(subscriber);
+  }
+
+  private cancelIdle(out: Output): void {
+    if (out.idleTimer) clearTimeout(out.idleTimer);
+    out.idleTimer = null;
+  }
+
+  /** Líný výstup bez posluchačů → po RADIO_LAZY_ENCODER_IDLE_SEC enkodér zastavit. */
+  private scheduleIdle(out: Output): void {
+    if (!out.lazy || !out.running || out.idleTimer) return;
+    if (out.subscribers.size || out.pending.size) return;
+    out.idleTimer = setTimeout(() => {
+      out.idleTimer = null;
+      // Mezitím se někdo připojil, nebo výstup už neplatí (stop / nový start).
+      if (out.subscribers.size || out.pending.size) return;
+      if (this.outputs.get(out.format) !== out) return;
+      this.sleepOutput(out);
+    }, getLazyEncoderIdleMs());
+    out.idleTimer.unref?.();
+  }
+
+  private newEncoder(out: Output): StreamEncoder {
+    // Rámce jen od aktuálního enkodéru výstupu — dobíhající starý (po stop) se zahodí.
+    const enc: StreamEncoder = new StreamEncoder(
+      this.ffmpegPath!,
+      (frames) => {
+        if (out.encoder === enc && out.running) this.onEncodedFrames(out.format, frames);
+      },
+      out.format,
+    );
+    return enc;
+  }
+
+  /** Probudit líný enkodér: spustit a předplnit posledními vteřinami mixu (burst pro prvního posluchače). */
+  private wakeOutput(out: Output): void {
+    if (!this.ffmpegPath || out.running) return;
+    this.cancelIdle(out);
+    out.burst = [];
+    out.burstBytes = 0;
+    out.encoder = this.newEncoder(out);
+    out.running = true;
+    out.lastBytesAt = Date.now();
+    out.encoder.start();
+    // Předplnění: PCM, které už slyší ostatní kvality → první posluchač má hned burst
+    // a stejné zpoždění vůči „právě hraje“ jako u běžících enkodérů.
+    let frames = 0;
+    for (const pcm of this.pcmRing) {
+      out.encoder.write(pcm);
+      frames += pcm.length / 2;
+    }
+    out.warmBytes = Math.floor((frames / SAMPLE_RATE) * out.bytesPerSec * 0.85);
+    out.warming = true;
+    if (out.warmTimer) clearTimeout(out.warmTimer);
+    out.warmTimer = setTimeout(() => this.finishWarmup(out), LAZY_WARM_MAX_MS);
+    radioLog("◉", c.dim(`enkodér ${out.format.toUpperCase()} spuštěn (posluchač)`));
+  }
+
+  /** Zahřátí hotové (nebo vypršelo) → čekající posluchači dostanou burst a jdou živě. */
+  private finishWarmup(out: Output): void {
+    if (out.warmTimer) clearTimeout(out.warmTimer);
+    out.warmTimer = null;
+    if (!out.warming) return;
+    out.warming = false;
+    const waiting = [...out.pending];
+    out.pending.clear();
+    for (const [sub, burstSec] of waiting) this.attachSubscriber(out, sub, burstSec);
+  }
+
+  /** Uspat líný enkodér (žádný posluchač). Buffer se zahodí — příští probuzení předplní čerstvý. */
+  private sleepOutput(out: Output): void {
+    if (!out.lazy || !out.running) return;
+    this.cancelIdle(out);
+    if (out.warmTimer) clearTimeout(out.warmTimer);
+    out.warmTimer = null;
+    out.warming = false;
+    out.running = false;
+    out.encoder.stop();
+    out.burst = [];
+    out.burstBytes = 0;
+    radioLog("◌", c.dim(`enkodér ${out.format.toUpperCase()} uspán (bez posluchačů)`));
+  }
+
+  /** Posledních LAZY_PREFILL_SEC mixu — jen když existuje líný výstup. */
+  private pcmRing: Int16Array[] = [];
+  private pcmRingFrames = 0;
+  private hasLazyOutputs = false;
+
+  private pushPcmRing(pcm: Int16Array): void {
+    this.pcmRing.push(pcm);
+    this.pcmRingFrames += pcm.length / 2;
+    const limit = LAZY_PREFILL_SEC * SAMPLE_RATE;
+    while (this.pcmRing.length > 1 && this.pcmRingFrames - this.pcmRing[0]!.length / 2 >= limit) {
+      this.pcmRingFrames -= this.pcmRing.shift()!.length / 2;
     }
   }
 
@@ -792,6 +1175,7 @@ export class RadioEngine {
   private onEncodedFrames(format: StreamFormat, frames: Buffer): void {
     const out = this.outputs.get(format);
     if (!out) return;
+    out.lastBytesAt = Date.now();
     const data = new Uint8Array(frames);
     for (const sub of out.subscribers) sub.enqueue(data);
     if (format === "mp3") {
@@ -813,22 +1197,47 @@ export class RadioEngine {
     ) {
       out.burstBytes -= out.burst.shift()!.length;
     }
+    // Líný enkodér dokódoval předplnění → pustit čekající posluchače.
+    if (out.warming && out.burstBytes >= out.warmBytes) this.finishWarmup(out);
   }
 
-  private startOutput(format: StreamFormat): void {
-    const encoder = new StreamEncoder(
-      this.ffmpegPath!,
-      (frames) => this.onEncodedFrames(format, frames),
+  /** @param lazy true = enkodér se spustí až s prvním posluchačem (AAC kvality). */
+  private startOutput(format: StreamFormat, lazy = false): void {
+    const out: Output = {
       format,
-    );
-    this.outputs.set(format, {
-      encoder,
+      encoder: null as unknown as StreamEncoder,
       subscribers: new Set(),
       burst: [],
       burstBytes: 0,
-      bytesPerSec: (encoder.bitrateKbps * 1000) / 8,
-    });
-    encoder.start();
+      bytesPerSec: 0,
+      lastBytesAt: Date.now(),
+      lazy,
+      running: false,
+      warming: false,
+      warmBytes: 0,
+      pending: new Map(),
+      warmTimer: null,
+      idleTimer: null,
+    };
+    out.encoder = this.newEncoder(out);
+    out.bytesPerSec = (out.encoder.bitrateKbps * 1000) / 8;
+    this.outputs.set(format, out);
+    if (lazy) {
+      this.hasLazyOutputs = true;
+      return;
+    }
+    out.running = true;
+    out.encoder.start();
+  }
+
+  /** Hlídač: zabít a znovu spustit enkodér jedné kvality (posluchači i buffer zůstávají). Uspaný líný se nechá spát. */
+  private restartOutput(format: StreamFormat): void {
+    const out = this.outputs.get(format);
+    if (!out || !this.ffmpegPath || !out.running) return;
+    out.encoder.stop();
+    out.encoder = this.newEncoder(out);
+    out.lastBytesAt = Date.now();
+    out.encoder.start();
   }
 
   // ───────────────────────── start / stop ─────────────────────────
@@ -855,24 +1264,55 @@ export class RadioEngine {
     await this.activities.load();
     await loadGenres();
     // Žánry: první dávka po minutě, pak každých 10 minut, dokud knihovna nemá všechno.
-    setTimeout(() => void this.classifyGenresTick(), 60_000);
-    setInterval(() => void this.classifyGenresTick(), 10 * 60_000).unref?.();
+    this.clearBgTimers();
+    this.bgTimers.push(setTimeout(() => void this.classifyGenresTick(), 60_000));
+    const genreTimer = setInterval(() => void this.classifyGenresTick(), 10 * 60_000);
+    genreTimer.unref?.();
+    this.bgTimers.push(genreTimer);
     this.schedule = await loadSchedule();
     this.tickerMessages = boot.tickerMessages ?? [];
-    void cleanupVoiceNotes().catch(() => {});
+    // Úklid hlasovek při startu a pak každou hodinu (stáří, strop složky, sirotci mimo seznam).
+    void this.cleanupVoice();
+    const voiceTimer = setInterval(() => void this.cleanupVoice(), 60 * 60_000);
+    voiceTimer.unref?.();
+    this.bgTimers.push(voiceTimer);
 
-    const catalog = await getCatalog();
-    this.requests = (boot.listenerRequests ?? []).filter((id) =>
-      catalog.has(id),
-    );
+    // Knihovna se nenačte ani ze snapshotu → start i tak (prázdný katalog), rotace to zkusí znovu.
+    const catalog = await getCatalog().catch((err: unknown) => {
+      radioLog.err("Knihovnu nejde načíst", `${(err instanceof Error ? err.message : String(err)).slice(0, 140)} · zkusím znovu při další skladbě`);
+      return new Map<string, CatalogEntry>();
+    });
+    this.libraryEmpty = catalog.size === 0;
+    if (this.libraryEmpty && getCatalogStats().stationExcluded > 0) {
+      radioLog.warn(
+        `Žádné skladby pro tuto stanici (${getCatalogStats().stationExcluded} ve sdílené knihovně jsou pro jiné stanice)`,
+        "hraje záložní program — označ skladby ve studiu nebo importuj",
+      );
+    }
+    // Záchranná fronta: radio-state.json je prázdný/poškozený nebo knihovna nejde → poslední známé pořadí.
+    // RADIO_QUEUE_SNAPSHOT=0 vypíná zápis i čtení — starý soubor z dřívějška pak nesmí nic vracet.
+    const snap = isSnapshotEnabled() ? await readQueueSnapshot() : null;
+    const fromSnapshot = isCatalogFromSnapshot();
+    this.requests = (
+      boot.listenerRequests?.length ? boot.listenerRequests : (snap?.requests ?? [])
+    ).filter((id) => catalog.has(id));
     this.history = (
       boot.rotationHistory?.length
         ? boot.rotationHistory
-        : this.recentlyPlayed.map((t) => t.uuid)
+        : this.recentlyPlayed.length
+          ? this.recentlyPlayed.map((t) => t.uuid)
+          : (snap?.history ?? [])
     ).slice(0, HISTORY_LIMIT);
     // Frontu plánujeme vždy znovu — uložená může být ze starší relace a
-    // nevěděla by, co hrálo mezitím (rozestupy interpretů).
-    this.queue = [];
+    // nevěděla by, co hrálo mezitím (rozestupy interpretů). Výjimka: knihovna nejde načíst,
+    // pak hraje poslední známé pořadí ze snapshotu.
+    this.queue = fromSnapshot && snap ? snap.queue.filter((id) => catalog.has(id)) : [];
+    if (fromSnapshot) {
+      radioLog(
+        "⚠",
+        c.yellow(`Knihovna nejde načíst — hraji záchrannou frontu (${catalog.size} skladeb, fronta ${this.queue.length})`),
+      );
+    }
 
     this.midsongConfig = getMidsongConfig();
     this.midsongCountdown = randomMidsongInterval(this.midsongConfig);
@@ -883,20 +1323,43 @@ export class RadioEngine {
     }
     this.fallbackPaths = getFallbackPaths(this.midsongConfig.paths);
 
-    this.startOutput("mp3");
-    if (isAacEnabled()) this.startOutput("aac");
-    if (isAacLowEnabled()) this.startOutput("aac-lo");
-    this.started = true;
-    this.startPump();
+    // MP3 (Icecast / FiveM / výchozí) běží vždy; AAC kvality líně — až s prvním posluchačem
+    // (2 vCPU: každý ffmpeg enkodér stojí CPU). RADIO_LAZY_ENCODERS=0 = všechny trvale jako dřív.
+    const lazy = isLazyEncodersEnabled();
+    this.hasLazyOutputs = false;
+    this.pcmRing = [];
+    this.pcmRingFrames = 0;
+    try {
+      this.startOutput("mp3");
+      if (isAacEnabled()) this.startOutput("aac", lazy);
+      if (isAacLowEnabled()) this.startOutput("aac-lo", lazy);
+      if (isAacHiEnabled()) this.startOutput("aac-hi", lazy);
+      this.started = true;
+      this.broadcastStartedAt = Date.now();
+      this.lastAudibleAt = this.broadcastStartedAt;
+      this.lastProgramAt = this.broadcastStartedAt;
+      this.startPump();
+    } catch (err) {
+      // Nevysílá se — nenechat běžet rozjeté enkodéry / časovače (volající start zopakuje restartem).
+      await this.stop().catch(() => {});
+      throw err;
+    }
 
+    // Od teď mixer vysílá — chyba navázání ani výpisu nesmí start shodit (hraje se dál od nové skladby).
     // Navázat tam, kde rádio skončilo (když restart přišel uprostřed skladby).
     const resumed = await this.tryResume(
       boot.nowPlaying?.uuid,
       boot.trackStartedAt,
-    );
+    ).catch((err: unknown) => {
+      console.warn("[radio] Navázání po restartu selhalo:", err instanceof Error ? err.message : err);
+      return false;
+    });
     if (!resumed) this.nowPlaying = null;
 
     await this.refillQueue();
+    await this.logStartup().catch((err: unknown) => {
+      console.warn("[radio] Výpis startu selhal:", err instanceof Error ? err.message : err);
+    });
     void this.prepareNext();
     this.emitStatus(true);
   }
@@ -922,8 +1385,14 @@ export class RadioEngine {
     return true;
   }
 
+  private clearBgTimers(): void {
+    for (const t of this.bgTimers) clearTimeout(t);
+    this.bgTimers = [];
+  }
+
   async stop(): Promise<void> {
     this.started = false;
+    this.clearBgTimers();
     if (this.pumpTimer) clearInterval(this.pumpTimer);
     this.pumpTimer = null;
     if (this.requestTimer) clearInterval(this.requestTimer);
@@ -933,13 +1402,27 @@ export class RadioEngine {
     void this.listenerStats.save().catch(() => {});
     for (const t of this.announceTimers) clearTimeout(t);
     this.announceTimers.clear();
-    for (const out of this.outputs.values()) out.encoder.stop();
+    for (const out of this.outputs.values()) {
+      this.cancelIdle(out);
+      if (out.warmTimer) clearTimeout(out.warmTimer);
+      out.warmTimer = null;
+      out.warming = false;
+      out.running = false;
+      out.encoder.stop();
+    }
     this.outputs.clear();
+    this.pcmRing = [];
+    this.pcmRingFrames = 0;
     for (const v of [this.main, ...this.tails]) v?.deck.dispose();
     this.main = null;
     this.tails = [];
     if (this.next) this.disposePrepared(this.next);
     this.next = null;
+    this.talk?.jingle.deck.dispose();
+    this.talk = null;
+    this.talkKit.bed?.deck.dispose();
+    this.talkKit.jingle?.deck.dispose();
+    this.talkKit = { bed: null, jingle: null };
     await setBroadcasting(false);
     this.emitStatus(true);
   }
@@ -955,6 +1438,12 @@ export class RadioEngine {
     this.clockStart = performance.now();
     this.frame = 0;
     this.silentSince = 0;
+    this.armPump();
+  }
+
+  /** Časovač mixeru (bez nulování hodin — hlídač ho tak může nahodit znovu za běhu). */
+  private armPump(): void {
+    if (this.pumpTimer) clearInterval(this.pumpTimer);
     const lead = secToFrames(LEAD_SEC);
 
     this.pumpTimer = setInterval(() => {
@@ -972,11 +1461,41 @@ export class RadioEngine {
         due = BLOCK_FRAMES;
       }
 
+      // Dohánění je shora omezené (nad 2 s se hodiny přenastaví) → max. ~86 bloků na tik.
       while (due >= BLOCK_FRAMES) {
-        this.mixBlock(BLOCK_FRAMES);
+        const f0 = this.frame;
+        try {
+          this.mixBlock(BLOCK_FRAMES);
+        } catch (err) {
+          // Výjimka v časovači by shodila celý proces. Místo toho blok ticha (časování drží),
+          // log jen občas; trvalou chybu (ticho) pozná a řeší hlídač (watchdog: ticho → oživení → restart).
+          this.onPumpError(err, f0);
+        }
         due -= BLOCK_FRAMES;
       }
     }, 20);
+  }
+
+  private onPumpError(err: unknown, f0: number): void {
+    this.pumpErrors += 1;
+    const now = Date.now();
+    if (now - this.pumpErrorLoggedAt > 10_000) {
+      this.pumpErrorLoggedAt = now;
+      console.error(
+        `[radio] Chyba mixeru (${this.pumpErrors}× celkem) — blok nahrazen tichem:`,
+        err instanceof Error ? (err.stack ?? err.message).slice(0, 600) : err,
+      );
+    }
+    // Blok se nedomíchal (snímek neposunut) → poslat ticho, ať enkodéry i posluchači drží tempo.
+    if (this.frame !== f0) return;
+    try {
+      const out = new Int16Array(BLOCK_FRAMES * 2);
+      this.frame += BLOCK_FRAMES;
+      for (const o of this.outputs.values()) if (o.running) o.encoder.write(out);
+      if (this.hasLazyOutputs) this.pushPcmRing(out);
+    } catch {
+      // ani ticho nejde zapsat — hlídač enkodéry nahodí znovu
+    }
   }
 
   private envelope(v: Voice, f: number): number {
@@ -1000,12 +1519,24 @@ export class RadioEngine {
     const acc = new Float32Array(n * 2);
     const voices = this.main ? [this.main, ...this.tails] : this.tails;
     for (const v of voices) {
-      const pcm = v.deck.read(n);
+      let pcm: Int16Array | Float32Array = v.deck.read(n);
+      if (v.bass) {
+        pcm = v.bass.process(pcm as Int16Array, n, f0);
+        if (v.bass.finished(f0 + n)) v.bass = null;
+      }
+      if (v.sweep) pcm = v.sweep.process(pcm, n, f0);
+      // Ozvěna: vstup je signál před obálkou, mokrý výstup se přičte bez ní (dozní po fade-outu).
+      const wet = v.echo ? v.echo.process(pcm, n, f0) : null;
       for (let i = 0; i < n; i++) {
         const g = this.envelope(v, f0 + i) * v.gain;
-        if (g === 0) continue;
-        acc[i * 2] += pcm[i * 2]! * g;
-        acc[i * 2 + 1] += pcm[i * 2 + 1]! * g;
+        if (g !== 0) {
+          acc[i * 2] += pcm[i * 2]! * g;
+          acc[i * 2 + 1] += pcm[i * 2 + 1]! * g;
+        }
+        if (wet) {
+          acc[i * 2] += wet[i * 2]! * v.gain;
+          acc[i * 2 + 1] += wet[i * 2 + 1]! * v.gain;
+        }
       }
     }
 
@@ -1021,24 +1552,36 @@ export class RadioEngine {
     }
 
     const out = new Int16Array(n * 2);
+    let peak = 0;
     for (let i = 0; i < acc.length; i++) {
       const s = acc[i]!;
       out[i] = s > 32767 ? 32767 : s < -32768 ? -32768 : s;
+      if (s > peak) peak = s;
+      else if (-s > peak) peak = -s;
+    }
+    // Hlídač: je ve vysílání zvuk a hraje skutečný program (ne záložní jingle)?
+    if (peak >= AUDIBLE_PEAK || (this.main && !this.main.filler)) {
+      const nowMs = Date.now();
+      if (peak >= AUDIBLE_PEAK) this.lastAudibleAt = nowMs;
+      if (this.main && !this.main.filler) this.lastProgramAt = nowMs;
     }
     this.frame += n;
-    for (const o of this.outputs.values()) o.encoder.write(out);
+    for (const o of this.outputs.values()) if (o.running) o.encoder.write(out);
+    if (this.hasLazyOutputs) this.pushPcmRing(out);
 
     const fEnd = this.frame;
     this.tails = this.tails.filter((v) => {
       const faded =
         v.fadeOutStart !== null && fEnd >= v.fadeOutStart + v.fadeOutFrames;
-      const done = faded || v.deck.ended || fEnd >= v.endFrame + SAMPLE_RATE;
+      const over = faded || v.deck.ended || fEnd >= v.endFrame + SAMPLE_RATE;
+      // Ozvěna musí dozvučet i po konci skladby.
+      const done = over && (!v.echo || fEnd >= v.echo.holdUntil);
       if (done) v.deck.dispose();
       return !done;
     });
 
     const segment: PlaybackSegment =
-      this.main?.kind === "bed"
+      this.main?.kind === "bed" || this.main?.kind === "talk"
         ? "talk"
         : this.main?.kind === "stinger"
           ? "stinger"
@@ -1140,9 +1683,173 @@ export class RadioEngine {
         .save()
         .catch((err: unknown) => console.warn("[stats] Uložení selhalo:", err));
     }
-    void this.runSchedule();
+    void this.runSchedule().catch((err: unknown) =>
+      console.warn("[radio] Plán vysílání selhal:", err instanceof Error ? err.message : err),
+    );
+    this.consoleTick();
     // Začátek / konec směny AI moderátora → posluchači hned vidí, kdo moderuje.
     this.emitStatus();
+  }
+
+  // ───────────────────────── konzole: posluchači, zdraví, start ─────────────────────────
+  // Vše se děje na událostech / v clockTicku (20 s), nikdy v mixeru po blocích; žádné await, žádná síť.
+
+  /** Co hlásit do konzole: změna posluchačů (nejvýš 1× / 30 s), rekord dne, podtečení dekodéru, zdraví po N min. */
+  private consoleTick(): void {
+    try {
+      const now = Date.now();
+      // Podtečení dekodéru hrající skladby — vzorek po 20 s (počítadlo je u každého decku zvlášť).
+      const m = this.main;
+      if (m && (m.kind === "track" || m.kind === "bed") && !m.deck.ended) {
+        if (this.logUnderrunDeck === m.deck) this.logUnderruns += Math.max(0, m.deck.underruns - this.logUnderrunBase);
+        this.logUnderrunDeck = m.deck;
+        this.logUnderrunBase = m.deck.underruns;
+      } else {
+        this.logUnderrunDeck = null;
+      }
+
+      // Posluchači.
+      const n = this.listenerCount;
+      if (n > 0) this.lastListenerAt = Date.now();
+      const day = stationClock().date;
+      if (this.logPeak.date !== day) this.logPeak = { date: day, n };
+      else if (n > this.logPeak.n) {
+        const before = this.logPeak.n;
+        this.logPeak.n = n;
+        if (before > 0 && n >= 2) {
+          const r = listenerRecordLine(n);
+          radioLog("🏆", r.text);
+        }
+      }
+      if (n !== this.logListeners && now - this.logListenersAt >= 30_000) {
+        const l = listenersLine(this.logListeners, n, this.logPeak.n);
+        radioLog("👥", l.text, l.detail);
+        this.logListeners = n;
+        this.logListenersAt = now;
+      }
+
+      // Zdraví každých RADIO_LOG_STATUS_MIN minut (výchozí 10, 0 vypne).
+      const raw = Number(process.env.RADIO_LOG_STATUS_MIN?.trim());
+      const min = process.env.RADIO_LOG_STATUS_MIN?.trim() && Number.isFinite(raw) && raw >= 0 ? Math.min(raw, 24 * 60) : 10;
+      if (min > 0) {
+        if (!this.logHealthAt) this.logHealthAt = now;
+        else if (now - this.logHealthAt >= min * 60_000 - 1_000) {
+          this.logHealthAt = now;
+          this.logHealth(min);
+        }
+      }
+    } catch {
+      // konzole nesmí zdržet vysílání
+    }
+  }
+
+  /** Souhrn „zdraví“ — jen z hotových stavů (watchdog, záloha, AI rozpočet), bez sítě a bez těžkých výpočtů. */
+  private logHealth(windowMin: number): void {
+    const ai = this.aiDj.consoleSummary();
+    const bk = getBackupConfig();
+    const last = getLastBackup();
+    const h = healthLines({
+      startedAt: this.broadcastStartedAt || Date.now(),
+      now: Date.now(),
+      listeners: this.listenerCount,
+      peakToday: this.logPeak.n,
+      queue: this.queueRemaining,
+      rssMb: Math.round(process.memoryUsage.rss() / 1024 / 1024),
+      underruns: this.logUnderruns,
+      windowMin,
+      nowPlaying: this.main?.kind === "track" && this.main.meta ? `${this.main.meta.artist} — ${this.main.meta.title}` : null,
+      ai: {
+        enabled: ai.enabled,
+        textModel: ai.textModel,
+        creditsRemaining: ai.creditsRemaining,
+        creditsTotal: ai.creditsTotal,
+        inputsLeftToday: ai.inputsLeftToday,
+        inputsToday: ai.inputsToday,
+        lastError: ai.lastError,
+      },
+      backup: { enabled: bk.enabled, name: last?.name ?? null, bytes: last?.bytes ?? null, at: last?.at ?? null },
+    });
+    this.logUnderruns = 0;
+    radioLog("💓", h.text, h.detail);
+    if (h.more) radioLogMore(c.dim(h.more));
+  }
+
+  /** Startovní „okno“ v konzoli — jednou po nastartování enginu. */
+  private async logStartup(): Promise<void> {
+    try {
+      const catalog = await getCatalog().catch(() => new Map<string, CatalogEntry>());
+      let version: string | null = null;
+      try {
+        const pkg = JSON.parse(await readFile(path.join(process.cwd(), "package.json"), "utf8")) as { version?: unknown };
+        version = typeof pkg.version === "string" ? pkg.version : null;
+      } catch {
+        version = null;
+      }
+      let tempo = 0;
+      let energy = 0;
+      let key = 0;
+      for (const e of catalog.values()) {
+        if (e.bpm != null) tempo++;
+        if (e.energy != null) energy++;
+        if (e.key) key++;
+      }
+      const stats = getCatalogStats();
+      const ai = this.aiDj.consoleSummary();
+      const bk = getBackupConfig();
+      const rawStatus = Number(process.env.RADIO_LOG_STATUS_MIN?.trim());
+      const info: StartupInfo = {
+        station: getStationConfig().name,
+        version,
+        nodeVersion: process.version,
+        startedAt: new Date(),
+        library: {
+          total: catalog.size,
+          tempo,
+          energy,
+          key,
+          health: stats.healthChecked,
+          healthBlocked: stats.healthBlocked,
+          fromSnapshot: isCatalogFromSnapshot(),
+        },
+        streams: [...this.outputs].map(([format, o]) => ({ format, kbps: o.encoder.bitrateKbps })),
+        features: {
+          beatMix: envOn("RADIO_BEATMIX"),
+          bassSwap: envOn("RADIO_BASSSWAP"),
+          tempoSync: envOn("RADIO_TEMPO_SYNC"),
+          octave: envOn("RADIO_BEATMIX_OCTAVE"),
+          tailSweep: envOn("RADIO_TAILFX_SWEEP"),
+          tailEcho: envOn("RADIO_TAILFX_ECHO"),
+          speechXfade: envOn("RADIO_SPEECH_XFADE"),
+          flow: envOn("RADIO_FLOW"),
+          flowEnergyBlocks: envOn("RADIO_ENERGY_BLOCKS"),
+          flowWaves: envOn("RADIO_ENERGY_WAVES"),
+          flowStyle: envOn("RADIO_STYLE_REPEAT"),
+          flowAudioEnergy: envOn("RADIO_AUDIO_ENERGY"),
+          watchdog: getWatchdogConfig().enabled,
+          snapshot: isSnapshotEnabled(),
+          backup: bk,
+          trackHealth: envOn("RADIO_TRACK_HEALTH"),
+          healthBlock: envOn("RADIO_HEALTH_BLOCK"),
+          statusMin:
+            process.env.RADIO_LOG_STATUS_MIN?.trim() && Number.isFinite(rawStatus) && rawStatus >= 0 ? Math.min(rawStatus, 24 * 60) : 10,
+        },
+        ai: {
+          enabled: ai.enabled,
+          textProvider: ai.textProvider,
+          textModel: ai.textModel,
+          textKey: ai.textKey,
+          voiceKey: ai.voiceKey,
+          voiceModel: ai.voiceModel,
+          hosts: ai.hosts,
+        },
+        shift: this.aiDj.shiftOverview(this.djFallbackName()),
+        queue: this.queueRemaining,
+        requests: this.requests.length,
+      };
+      radioLogBlock(startupBlock(info));
+    } catch (err) {
+      radioLog.warn("Startovní shrnutí se nepodařilo sestavit", err instanceof Error ? err.message.slice(0, 120) : undefined);
+    }
   }
 
   /** Jména AI moderátorů se směnou, když AI moderátor běží (jinak null = AutoDJ). */
@@ -1230,9 +1937,17 @@ export class RadioEngine {
     await deck.waitReady();
     this.voiceClip?.dispose();
     this.voiceClip = deck;
+    // Hlas teprve teď opravdu začal → otázka dne se otevře na webu, odpovědi se označí za přečtené apod.
+    const after = this.pendingAfter.get(requestId);
+    if (after) {
+      this.pendingAfter.delete(requestId);
+      this.afterSegment(after);
+    }
     // AI v noci: hlas o 2,5 dB tišší a hudba pod ním ztlumená o dalších 6 dB.
     this.clipNight = !!label && isNightHour(stationClock().hour);
     this.clipGain = this.clipNight ? Math.pow(10, -2.5 / 20) : 1;
+    // Hlasovka posluchače → započítat do hodinového stropu (RADIO_VOICE_AIR_MAX_PER_HOUR).
+    if (!label) this.voiceAirTimes.push(Date.now());
     if (label) radioLog("🤖", c.cyan(`${label} mluví`));
     else
       radioLog(
@@ -1259,6 +1974,7 @@ export class RadioEngine {
     const ffmpegPath = this.ffmpegPath;
     if (
       !s.enabled ||
+      s.voiceReplies === false ||
       !ffmpegPath ||
       !this.aiDj.isConfigured() ||
       this.aiDj.isBusy ||
@@ -1268,7 +1984,7 @@ export class RadioEngine {
     if (!this.aiDj.hostsAt(new Date(), this.djFallbackName()).length) return;
     if (!this.hasListeners()) return;
     try {
-      const text = await this.aiDj.transcribe(file);
+      const text = await this.transcribeCapped(file);
       if (!text) return;
       const ctx = await this.buildDjContext(
         this.nowPlaying,
@@ -1276,6 +1992,8 @@ export class RadioEngine {
         "voice-reply",
         { id: messageId, from, text },
       );
+      // Odpověď se počítá do dnešního přídělu jako běžný vstup — po vyčerpání se nevolá.
+      if (!this.aiDj.budget().canSpeak) return;
       const seg = await this.aiDj.createSegment(ctx, ffmpegPath, true);
       // Počkat, až hlasovka dohraje (max. minuta).
       for (let i = 0; i < 120 && this.voiceClip; i++)
@@ -1304,6 +2022,54 @@ export class RadioEngine {
   stopVoiceNote(): void {
     this.voiceClip?.dispose();
     this.voiceClip = null;
+  }
+
+  /** Úklid složky _voice; sirotky (hlasovky mimo přání / vzkazy) maže jen při spolehlivém seznamu. */
+  private async cleanupVoice(): Promise<void> {
+    try {
+      let keep: Set<string> | undefined;
+      try {
+        keep = new Set([
+          ...this.requestLog.map((r) => r.id),
+          ...this.reservedRequests.keys(),
+          ...(await listMessageIdsStrict()),
+        ]);
+      } catch {
+        keep = undefined; // seznam vzkazů nejde přečíst → jen stáří a strop
+      }
+      await cleanupVoiceNotes(keep);
+    } catch (err) {
+      console.warn("[radio] Úklid hlasovek selhal:", err instanceof Error ? err.message : err);
+    }
+  }
+
+  /** Kdy zazněly hlasovky posluchačů (posledních 60 min) — strop pro celé rádio. */
+  private voiceAirTimes: number[] = [];
+
+  /** Smí teď automaticky zaznít další hlasovka posluchače? (RADIO_VOICE_AIR_MAX_PER_HOUR, výchozí 4) */
+  private voiceAirAllowed(): boolean {
+    const raw = Number(process.env.RADIO_VOICE_AIR_MAX_PER_HOUR ?? 4);
+    const max = Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 4;
+    const cutoff = Date.now() - 3600_000;
+    this.voiceAirTimes = this.voiceAirTimes.filter((t) => t > cutoff);
+    return this.voiceAirTimes.length < max;
+  }
+
+  /** Přepisy hlasovek (STT) za den stanice — strop RADIO_STT_MAX_PER_DAY (výchozí 60). */
+  private sttUsage = { date: "", n: 0 };
+
+  /** Přepis hlasovky se započtením do denního stropu; po překročení null (nepřepisuje se). */
+  private async transcribeCapped(file: string): Promise<string | null> {
+    const raw = Number(process.env.RADIO_STT_MAX_PER_DAY ?? 60);
+    const max = Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 60;
+    const day = stationClock().date;
+    if (this.sttUsage.date !== day) this.sttUsage = { date: day, n: 0 };
+    if (this.sttUsage.n >= max) {
+      console.warn("[ai-dj] Denní strop přepisů hlasovek vyčerpán (RADIO_STT_MAX_PER_DAY).");
+      return null;
+    }
+    this.sttUsage.n++;
+    return this.aiDj.transcribe(file).catch(() => null);
   }
 
   /**
@@ -1384,7 +2150,15 @@ export class RadioEngine {
     const req = [...this.requestLog]
       .reverse()
       .find((r) => r.uuid === nxt.uuid && r.status === "approved");
-    if (!req?.hasVoice || !req.autoApproved || this.introHandled.has(req.id))
+    // Jen přání schválené člověkem (automaticky schválené hlasovku nemá) a pod hodinovým stropem.
+    // Mluví-li moderátor živě, nechá se hlasovka na něm.
+    if (
+      !req?.hasVoice ||
+      req.autoApproved ||
+      this.mic?.active ||
+      this.introHandled.has(req.id) ||
+      !this.voiceAirAllowed()
+    )
       return false;
     this.voiceIntro = {
       uuid: nxt.uuid,
@@ -1399,8 +2173,8 @@ export class RadioEngine {
   }
 
   /**
-   * Hlasovka před přáním: ticho → hlasovka → odpověď AI → skladba naběhne
-   * (pomalu, pod posledními vteřinami odpovědi). Vrací true, dokud skladba čeká.
+   * Hlasovka před přáním: ticho → hlasovka → odpověď AI a s ní naběhne skladba
+   * (pod hlasem ztlumená). Bez odpovědi naběhne hned po hlasovce. Vrací true, dokud skladba čeká.
    */
   private runVoiceIntro(nxt: PreparedTrack, f: number): boolean {
     const intro = this.voiceIntro;
@@ -1454,12 +2228,8 @@ export class RadioEngine {
         .finally(() => (intro.busy = false));
       return true;
     }
-    // Odpověď běží: skladba naběhne pomalu ~6 s před jejím koncem.
-    const lead = secToFrames(6);
-    if (intro.replyEndFrame !== null && f >= intro.replyEndFrame - lead)
-      return start(6);
-    if (!this.voiceClip) return start(2);
-    return true;
+    // Moderátor začal odpovídat → v tu chvíli naběhne i přání (pod jeho hlasem ztlumené).
+    return start(2.5);
   }
 
   /** Hned po schválení přání s hlasovkou: přepis + odpověď AI, ať je hotová, než přání pojede. */
@@ -1472,6 +2242,7 @@ export class RadioEngine {
     if (
       !req.hasVoice ||
       !s.enabled ||
+      s.voiceReplies === false ||
       !ffmpegPath ||
       !this.aiDj.isConfigured() ||
       !this.aiDj.budget().canSpeak ||
@@ -1486,9 +2257,8 @@ export class RadioEngine {
     this.voiceReplies.set(req.id, slot);
     void (async () => {
       try {
-        const text =
-          transcript ??
-          (await this.aiDj.transcribe(voiceNotePath(req.id) ?? ""));
+        const file = voiceNotePath(req.id);
+        const text = transcript ?? (file ? await this.transcribeCapped(file) : null);
         if (!text) return;
         // Počkat, až AI dokončí rozpracovaný vstup (jeden hlas najednou).
         for (let i = 0; i < 90 && this.aiDj.isBusy; i++)
@@ -1503,6 +2273,8 @@ export class RadioEngine {
 (Posluchač si k tomu přeje: ${req.artist} — ${req.title}. Ta písnička začne hned po tvé odpovědi — na konci ji krátce uveď.)`,
           },
         );
+        // Odpověď se počítá do dnešního přídělu jako běžný vstup — po vyčerpání se nevolá.
+        if (!this.aiDj.budget().canSpeak) return;
         const seg = await this.aiDj.createSegment(ctx, ffmpegPath, true);
         slot.seg = {
           id: seg.id,
@@ -1582,36 +2354,234 @@ export class RadioEngine {
     void this.prepareBed();
   }
 
-  private async prepareBed(): Promise<void> {
-    if (this.bedPrepared || this.bedPreparing || !this.ffmpegPath) return;
-    this.bedPreparing = true;
-    try {
-      const file = await resolveBedPath(this.bedChoice, this.ffmpegPath);
-      if (!file) return;
-      const analysis = await getMixAnalysis(this.ffmpegPath, file);
-      const dur = analysis?.playEnd || ((await probeDuration(file)) ?? 0);
-      if (dur < 5) return;
-      const deck = new PcmDeck(this.ffmpegPath, file).start();
-      await deck.waitReady();
-      if (this.bedPrepared) {
-        deck.dispose();
-        return;
+  private prepareBed(): Promise<void> {
+    const ffmpegPath = this.ffmpegPath;
+    if (this.bedPrepared || !ffmpegPath) return Promise.resolve();
+    // Příprava už běží → počkat na ni. Dřív se hned vrátilo a controlBreak (dvojklik „pauza“,
+    // plán) ohlásil „podkres nejde připravit“ a zrušil pauzu, kterou první volání právě chystalo.
+    if (this.bedPreparing) return this.bedPreparing;
+    this.bedPreparing = (async () => {
+      try {
+        const file = await resolveBedPath(this.bedChoice, ffmpegPath);
+        if (!file) return;
+        const analysis = await getMixAnalysis(ffmpegPath, file);
+        const dur = analysis?.playEnd || ((await probeDuration(file)) ?? 0);
+        if (dur < 5) return;
+        const deck = new PcmDeck(ffmpegPath, file).start();
+        await deck.waitReady();
+        if (this.bedPrepared) {
+          deck.dispose();
+          return;
+        }
+        this.bedPrepared = {
+          path: file,
+          durationSec: dur,
+          deck,
+          gain: loudnessGain(analysis?.lufs) * Math.pow(10, this.bedLevelDb / 20),
+        };
+      } catch (err) {
+        console.warn("[radio] Podkres nejde připravit:", err);
       }
-      this.bedPrepared = {
-        path: file,
-        durationSec: dur,
-        deck,
-        gain: loudnessGain(analysis?.lufs) * Math.pow(10, this.bedLevelDb / 20),
-      };
-    } catch (err) {
-      console.warn("[radio] Podkres nejde připravit:", err);
-    } finally {
-      this.bedPreparing = false;
-    }
+    })().finally(() => {
+      this.bedPreparing = null;
+    });
+    return this.bedPreparing;
   }
 
   getBedOptions(): BedOption[] {
     return listBedOptions();
+  }
+
+  // ───────────────────────── delší AI vstup: podkres → jingle → skladba ─────────────────────────
+
+  /** Je připravený podkres i jingle (vlastní, nebo naplánovaný jingle před další skladbou)? */
+  private talkKitReady(nxt: PreparedTrack): boolean {
+    return Boolean(this.talkKit.bed && (this.talkKit.jingle || nxt.stinger));
+  }
+
+  /** Proč delší vstup nedostane podkres + jingle (null = může). */
+  private talkBlocked(nxt: PreparedTrack): string | null {
+    if (!this.canDjSpeak()) return "mluví moderátor / pauza na slovo";
+    if (!this.hasListeners()) return "nikdo neposlouchá";
+    if (this.voiceClip) return "zrovna hraje jiný hlas";
+    if (nxt.offsetSec > 0) return "skladba navazuje uprostřed";
+    if (this.voiceIntro?.uuid === nxt.uuid) return "přání s hlasovkou";
+    if (nxt.source === "request") {
+      const req = [...this.requestLog]
+        .reverse()
+        .find((r) => r.uuid === nxt.uuid && r.status === "approved");
+      if (req?.hasVoice) return "přání s hlasovkou";
+    }
+    if (!this.talkKit.bed) return "podkres není připravený";
+    if (!this.talkKit.jingle && !nxt.stinger)
+      return this.midsongConfig.paths.length ? "jingle není připravený" : "žádný jingle (MIDSONGS)";
+    return null;
+  }
+
+  /** Připraví dopředu podkres (střídavě z vestavěných variant) a jingle z MIDSONGS. */
+  private async prepareTalkKit(): Promise<void> {
+    if (this.talkKitPreparing || !this.ffmpegPath) return;
+    if (this.talkKit.bed && (this.talkKit.jingle || !this.midsongConfig.paths.length)) return;
+    // Po chybě (ffmpeg, prázdný adresář) to zkusit znovu nejdřív za minutu.
+    if (Date.now() - this.talkKitFailedAt < 60_000) return;
+    this.talkKitPreparing = true;
+    const ffmpegPath = this.ffmpegPath;
+    let failed = false;
+    try {
+      if (!this.talkKit.bed) {
+        const file = await pickVoiceBedPath(ffmpegPath);
+        if (file) {
+          const analysis = await getMixAnalysis(ffmpegPath, file);
+          const dur = analysis?.playEnd || ((await probeDuration(file)) ?? 0);
+          if (dur >= 5 && this.started) {
+            const deck = new PcmDeck(ffmpegPath, file).start();
+            await deck.waitReady();
+            if (this.talkKit.bed || !this.started) deck.dispose();
+            else
+              this.talkKit.bed = {
+                path: file,
+                durationSec: dur,
+                deck,
+                gain: loudnessGain(analysis?.lufs),
+              };
+          } else failed = true;
+        } else failed = true;
+      }
+      if (!this.talkKit.jingle && this.midsongConfig.paths.length && this.started) {
+        const st = await this.prepareStinger();
+        if (this.talkKit.jingle || !this.started) st?.deck.dispose();
+        else this.talkKit.jingle = st;
+        if (!st) failed = true;
+      }
+    } catch (err) {
+      failed = true;
+      console.warn("[radio] Podkres / jingle pro vstup nejde připravit:", err instanceof Error ? err.message : err);
+    } finally {
+      if (failed) this.talkKitFailedAt = Date.now();
+      this.talkKitPreparing = false;
+    }
+  }
+
+  /** Začátek vstupu: skladba doběhne pod hlasem, místo ní naběhne tichý podkres. */
+  private startTalk(
+    m: Voice,
+    nxt: PreparedTrack,
+    dj: { id: string; forUuid: string; durationSec?: number },
+    f: number,
+    remaining: number,
+  ): void {
+    const bed = this.talkKit.bed!;
+    this.talkKit.bed = null;
+    let jingle: PreparedStinger;
+    if (nxt.stinger) {
+      // Naplánovaný jingle před skladbou poslouží i jako jingle po hlasu (ne dva za sebou).
+      jingle = nxt.stinger;
+      nxt.stinger = null;
+    } else {
+      jingle = this.talkKit.jingle!;
+      this.talkKit.jingle = null;
+    }
+    const clipSec = dj.durationSec ?? 0;
+    this.djClip = null;
+    // Kvíz u téhle skladby se otevře stejně jako u vstupu přes přechod.
+    this.djAiredEarlyFor = dj.forUuid;
+    this.fadeOut(m, f, Math.max(remaining, secToFrames(0.5)));
+    this.tails.push(m);
+    // Pod hlasem se podkres ještě ztlumí duckingem — hlasitost tak, aby výsledek byl voiceBedDb() vůči hudbě.
+    const level = Math.min(1, Math.pow(10, voiceBedDb() / 20) / Math.max(this.duckLevel, 0.01));
+    this.main = {
+      kind: "talk",
+      uuid: null,
+      meta: null,
+      path: bed.path,
+      durationSec: bed.durationSec,
+      deck: bed.deck,
+      analysis: null,
+      gain: bed.gain * level,
+      startFrame: f,
+      endFrame: f + secToFrames(bed.durationSec),
+      // Nafade až s hlasem (do té doby ticho) — viz runTalkCues.
+      fadeInStart: Number.MAX_SAFE_INTEGER,
+      fadeInFrames: secToFrames(VOICE_BED_FADE_IN_SEC),
+      fadeOutStart: null,
+      fadeOutFrames: 1,
+    };
+    const talk: TalkState = {
+      clipSec,
+      stage: "loading",
+      since: f,
+      clipStart: 0,
+      jingle,
+    };
+    this.talk = talk;
+    radioLog(
+      "🎙",
+      c.cyan(`vstup ${dec(clipSec)} s → podkres + jingle`),
+      `${path.basename(bed.path, path.extname(bed.path))} · ${path.basename(jingle.path)}`,
+    );
+    void this.playVoiceNote(dj.id, this.djClipLabel ?? "AI moderátor")
+      .then((r) => {
+        if (this.talk !== talk) return;
+        if (r.ok && this.voiceClip) {
+          talk.stage = "playing";
+          talk.clipStart = this.frame;
+          if (this.main?.kind === "talk") this.main.fadeInStart = this.frame;
+          return;
+        }
+        talk.stage = "done";
+        // Hlas nezazněl → kvíz u téhle skladby se neotevře.
+        if (this.djAiredEarlyFor === dj.forUuid) this.djAiredEarlyFor = null;
+      })
+      .catch(() => {
+        if (this.talk !== talk) return;
+        talk.stage = "done";
+        if (this.djAiredEarlyFor === dj.forUuid) this.djAiredEarlyFor = null;
+      });
+    // Další kolo (jiná varianta podkresu) připravit dopředu.
+    void this.prepareTalkKit();
+  }
+
+  /** Během vstupu: podkres drží, ~0,6 s před koncem hlasu se stáhne; po hlasu jingle. */
+  private runTalkCues(m: Voice, f: number): void {
+    const t = this.talk;
+    if (!t) {
+      // Pojistka (stav ztracen) — rovnou hudba, nebo dohrát a záložní jingle.
+      if (this.next) {
+        this.fadeOut(m, f, secToFrames(VOICE_BED_FADE_OUT_SEC));
+        this.startTrack(this.next, f, 1);
+      } else this.retireMain(f, VOICE_BED_FADE_OUT_SEC);
+      return;
+    }
+    if (t.stage === "loading") {
+      // Hlas se nenačetl do 8 s → nečekat, jingle a hudba.
+      if (f - t.since < secToFrames(8)) return;
+      t.stage = "done";
+    }
+    if (t.stage === "playing") {
+      const end = t.clipStart + secToFrames(t.clipSec);
+      if (f >= end - secToFrames(VOICE_BED_FADE_OUT_SEC))
+        this.fadeOut(m, f, secToFrames(VOICE_BED_FADE_OUT_SEC));
+      // Pojistka: hlas hraje o 20 s déle, než měl → utnout, ať vysílání nestojí.
+      const overdue = f > end + secToFrames(20);
+      if (this.voiceClip && !overdue) return;
+      if (overdue) this.stopVoiceNote();
+    }
+    this.finishTalk(m, t, f);
+  }
+
+  /** Hlas dozněl → podkres pryč, jingle; skladba nastoupí do jeho doznívání (větev „stinger“ v runCues). */
+  private finishTalk(m: Voice, t: TalkState, f: number): void {
+    this.talk = null;
+    // Ztlumení pod hlasem zrušit hned, ať jingle zazní naplno (podkres si ztlumení ponechá, plynule dozní).
+    if (!this.mic?.active) {
+      m.gain *= this.duckGain;
+      this.duckGain = 1;
+      this.duckHoldUntil = 0;
+    }
+    this.fadeOut(m, f, secToFrames(VOICE_BED_FADE_OUT_SEC));
+    this.tails.push(m);
+    this.main = this.stingerVoice(t.jingle, f);
+    radioLog("♪", c.dim(`jingle ${path.basename(t.jingle.path)} · po vstupu`));
   }
 
   /**
@@ -1701,6 +2671,10 @@ export class RadioEngine {
       this.runBedCues(m, f, remaining);
       return;
     }
+    if (m.kind === "talk") {
+      this.runTalkCues(m, f);
+      return;
+    }
 
     // Pauza po této skladbě (nebo hned): místo další skladby naběhne podkres.
     if (m.kind === "track" && this.breakState === "armed" && this.bedPrepared) {
@@ -1725,8 +2699,34 @@ export class RadioEngine {
       return;
     }
 
-    // AI vstup přes konec dohrávající skladby (hudba se pod hlasem ztlumí, přechod proběhne pod ním).
     const dj = this.djClip;
+    // Delší AI vstup: skladba dohraje pod začátkem hlasu, hlas na tichém podkresu → jingle → další skladba.
+    // Když něco chybí (podkres, jingle, mluví někdo jiný…), jede vstup postaru (níž).
+    if (
+      dj &&
+      dj.forUuid === nxt.uuid &&
+      m.kind === "track" &&
+      voiceBedOn() &&
+      (dj.durationSec ?? 0) > voiceBedMinSec() &&
+      this.talkSkipId !== dj.id
+    ) {
+      if (!this.talkKitReady(nxt)) void this.prepareTalkKit();
+      if (remaining <= secToFrames(TALK_DECIDE_SEC) || ended) {
+        const why = this.talkBlocked(nxt);
+        if (why) {
+          this.talkSkipId = dj.id;
+          radioLog("🎙", c.dim(`vstup ${dec(dj.durationSec ?? 0)} s bez podkresu — ${why}`));
+        } else {
+          const lead = secToFrames(
+            dj.outroSec ? Math.min(dj.outroSec, TALK_LEAD_MAX_SEC) : TALK_LEAD_SEC,
+          );
+          if (remaining <= lead || ended) this.startTalk(m, nxt, dj, f, remaining);
+          return;
+        }
+      }
+    }
+
+    // AI vstup přes konec dohrávající skladby (hudba se pod hlasem ztlumí, přechod proběhne pod ním).
     if (
       dj?.outroSec &&
       dj.forUuid === nxt.uuid &&
@@ -1735,8 +2735,10 @@ export class RadioEngine {
       remaining <= secToFrames(dj.outroSec)
     ) {
       this.djClip = null;
-      if (this.canDjSpeak() && this.hasListeners())
+      if (this.canDjSpeak() && this.hasListeners()) {
+        this.djAiredEarlyFor = dj.forUuid;
         void this.playVoiceNote(dj.id, this.djClipLabel ?? "AI moderátor");
+      }
     }
 
     // Další je přání s hlasovkou → skladba dohraje do ticha a další počká na hlasovku.
@@ -1777,7 +2779,7 @@ export class RadioEngine {
       return;
     }
 
-    const plan =
+    let plan: { overlapSec: number; fadeOutSec: number; fadeInSec: number; kind: string } =
       getRadioTransition() === "cut"
         ? { overlapSec: 0.05, fadeOutSec: 0.05, fadeInSec: 0.02, kind: "cut" }
         : planTransition(
@@ -1786,19 +2788,136 @@ export class RadioEngine {
             m.durationSec,
             getCrossfadeSec(),
           );
-    const overlap = secToFrames(plan.overlapSec);
-    if (remaining <= overlap || ended) {
-      const fadeFrames = secToFrames(plan.fadeOutSec);
+    // Tvrdý nesoulad tónin (např. moll pod durem): krátký přechod, ať se dlouho „nemlátí“.
+    let shortenedByKey = false;
+    if (
+      plan.kind !== "cut" &&
+      plan.overlapSec > 2.5 &&
+      m.kind === "track" &&
+      nxt.offsetSec === 0 &&
+      keyClash(m.analysis?.tempo, nxt.analysis?.tempo)
+    ) {
+      plan = { ...plan, overlapSec: 2.5, fadeOutSec: 2.5, fadeInSec: 1.2 };
+      shortenedByKey = true;
+    }
+    // Moderátor mluví přes přechod (AI vstup / hlasovka / mikrofon): krátký, čistý dojezd (≤ ~4 s)
+    // a bez dlouhého beat-mixu, ať hlas nebojuje se dvěma skladbami najednou. RADIO_SPEECH_XFADE=0 vypne.
+    const speechOver =
+      process.env.RADIO_SPEECH_XFADE !== "0" &&
+      plan.kind !== "cut" &&
+      m.kind === "track" &&
+      nxt.offsetSec === 0 &&
+      (Boolean(this.voiceClip) ||
+        Boolean(this.mic?.active) ||
+        Boolean(
+          dj?.outroSec && dj.forUuid === nxt.uuid && this.canDjSpeak() && this.hasListeners(),
+        ));
+    if (speechOver && plan.overlapSec > 4) {
+      plan = {
+        ...plan,
+        overlapSec: 4,
+        fadeOutSec: 4,
+        fadeInSec: Math.min(plan.fadeInSec, 2),
+      };
+    }
+    // Obě skladby mají jisté a podobné tempo → přechod „na beat“ (doby na dobu, celé takty).
+    const beatKey = `${m.startFrame}:${nxt.uuid}`;
+    if (this.beatKey !== beatKey) {
+      this.beatKey = beatKey;
+      this.beatMix =
+        m.kind === "track" && getRadioTransition() !== "cut" && nxt.offsetSec === 0
+          ? planBeatMix(m.analysis, nxt.analysis, m.durationSec, nxt.leadSec ?? 0, plan.overlapSec)
+          : null;
+    }
+    const beat = speechOver ? null : this.beatMix;
+    const overlap = secToFrames(beat ? beat.overlapSec : plan.overlapSec);
+    const due = beat
+      ? f >= m.startFrame + secToFrames(beat.startSec)
+      : remaining <= overlap;
+    if (due || ended) {
+      const fadeFrames = secToFrames(beat ? beat.overlapSec : plan.fadeOutSec);
       const fadeStart = Math.max(f, m.endFrame - fadeFrames);
       this.fadeOut(
         m,
         fadeStart,
         Math.max(secToFrames(0.05), m.endFrame - fadeStart),
       );
-      this.transitionNote = `přechod ${Math.round(plan.overlapSec)} s`;
-      this.startTrack(nxt, f, plan.fadeInSec);
+      this.startTrack(nxt, f, beat ? beat.fadeInSec : plan.fadeInSec);
+      if (plan.kind !== "cut") this.armBassSwap(m, this.main, f, beat?.bpm ?? null);
+      if (plan.kind === "hard-end") this.armTailFx(m, f);
+      // Jeden řádek o přechodu (po ▶ nové skladby): typ, délka, BPM, efekty, důvod.
+      try {
+        const info: TransitionInfo = {
+          kind: beat ? "beat" : plan.kind,
+          overlapSec: beat ? beat.overlapSec : plan.overlapSec,
+          bpm: beat?.bpm ?? null,
+          effects: [
+            ...(m.bass ? ["bass-swap"] : []),
+            ...(m.sweep ? ["sweep"] : []),
+            ...(m.echo ? ["echo-out"] : []),
+          ],
+          tempoPct: nxt.tempoPct ?? null,
+          reasons: [
+            ...(shortenedByKey ? ["nesoulad tónin → kratší"] : []),
+            ...(speechOver ? ["hlas přes přechod → krátký dojezd"] : []),
+            ...(plan.kind === "cut" ? ["nastaven střih"] : []),
+          ],
+        };
+        radioLogMore(c.dim("↳ ") + transitionText(info));
+      } catch {
+        // konzole nesmí zdržet vysílání
+      }
     }
   }
+
+  /**
+   * Ostrý konec skladby (hard-end): odcházející skladba se místo holého fade-outu zavře
+   * lowpass sweepem (12 kHz → 250 Hz) a poslední údery dozní s ozvěnou (zpoždění = čtvrťová nota,
+   * jinak 375 ms). RADIO_TAILFX_SWEEP=0 / RADIO_TAILFX_ECHO=0 vypnou jednotlivé efekty.
+   */
+  private armTailFx(old: Voice, f: number): void {
+    if (old.kind !== "track" || old.fadeOutStart === null) return;
+    const start = Math.max(f, old.fadeOutStart);
+    const frames = old.fadeOutStart + old.fadeOutFrames - start;
+    if (frames < secToFrames(1.5)) return;
+    if (process.env.RADIO_TAILFX_SWEEP !== "0") {
+      old.sweep = new FilterSweep({ startFrame: start, frames }, SAMPLE_RATE);
+    }
+    if (process.env.RADIO_TAILFX_ECHO !== "0") {
+      const t = old.analysis?.tempo;
+      const bpm = t && t.conf >= 1.5 ? t.bpm : null;
+      old.echo = new EchoOut(
+        {
+          startFrame: start,
+          endFrame: start + frames,
+          delayFrames: secToFrames(echoDelaySec(bpm)),
+          feedback: 0.4,
+          wet: 0.35,
+        },
+        SAMPLE_RATE,
+      );
+    }
+  }
+
+  /**
+   * Bass-swap: v půlce přechodu odcházející skladba o basy přijde a příchozí je dostane
+   * (u přechodu na beat přesně na dobu). RADIO_BASSSWAP=0 vypne.
+   */
+  private armBassSwap(old: Voice, nw: Voice | null, f: number, bpm: number | null): void {
+    if (process.env.RADIO_BASSSWAP === "0") return;
+    if (!nw || nw.kind !== "track" || old.kind !== "track") return;
+    const overlap = old.endFrame - f;
+    if (overlap < secToFrames(3)) return;
+    const beat = bpm ? secToFrames(60 / bpm) : 0;
+    const mid = overlap * 0.5;
+    const swapFrame = f + (beat ? Math.round(mid / beat) * beat : Math.round(mid));
+    const rampFrames = beat ? Math.min(beat, secToFrames(0.6)) : secToFrames(0.5);
+    old.bass = new BassSwap({ dir: "out", swapFrame, rampFrames }, SAMPLE_RATE);
+    nw.bass = new BassSwap({ dir: "in", swapFrame, rampFrames }, SAMPLE_RATE);
+  }
+
+  private beatKey = "";
+  private beatMix: ReturnType<typeof planBeatMix> = null;
 
   private startStinger(item: PreparedTrack, f: number): void {
     const st = item.stinger!;
@@ -1833,10 +2952,18 @@ export class RadioEngine {
 
   /** Station ID místo ticha. Mixer pak hned naváže, jakmile je skladba připravená. */
   private startFallback(f: number): void {
-    void sendAlert(
-      "fallback",
-      "⚠️ Rádio nemá co hrát (prázdná fronta / chyba knihovny) — hraje záložní jingle nebo ticho.",
-    );
+    // Prázdná knihovna se ověří znovu (import mohl mezitím přidat skladby).
+    void getCatalog()
+      .then((cat) => {
+        this.libraryEmpty = cat.size === 0;
+      })
+      .catch(() => {});
+    if (!this.libraryEmpty) {
+      void sendAlert(
+        "fallback",
+        "⚠️ Rádio nemá co hrát (prázdná fronta / chyba knihovny) — hraje záložní jingle nebo ticho.",
+      );
+    }
     if (!this.ffmpegPath || !this.fallbackPaths.length) {
       this.silentSince = f;
       return;
@@ -1851,10 +2978,15 @@ export class RadioEngine {
       ...this.stingerVoice({ path: file, durationSec: 3600, deck, gain: 1 }, f),
       filler: true,
     };
-    radioLog(
-      "⚠",
-      c.yellow(`Není co hrát — záložní jingle ${path.basename(file)}`),
-    );
+    if (!this.libraryEmpty) {
+      radioLog(
+        "⚠",
+        c.yellow(`Není co hrát — záložní jingle ${path.basename(file)}`),
+      );
+    } else if (Date.now() - this.libraryEmptyLoggedAt > 10 * 60_000) {
+      this.libraryEmptyLoggedAt = Date.now();
+      radioLog("⏳", c.yellow("Knihovna je prázdná — čekám na první skladby (hraje záložní jingle)"), "import ve studiu");
+    }
     if (!this.preparing && !this.next) void this.prepareNext();
   }
 
@@ -1890,7 +3022,78 @@ export class RadioEngine {
     this.onTrackStarted(item);
   }
 
+  private tempoScanning = false;
+  private tempoScanDone = new Set<string>();
+
+  /**
+   * Po troškách doplní tempo, tóninu, energii a kontrolu zdraví knihovně: při každém startu
+   * skladby nejvýš TEMPO_SCAN_PER_TRACK skladeb, ffmpeg s nízkou prioritou a ne během
+   * mluveného slova (nezatíží vysílání na 2 vCPU). Rychleji jde `npm run analyze` na tvém PC
+   * a výsledek se na server dostane přes downloads/analysis-import.json.
+   * RADIO_TEMPO_SCAN=0 vypne.
+   */
+  private async scanTempos(): Promise<void> {
+    if (this.tempoScanning || !this.ffmpegPath || process.env.RADIO_TEMPO_SCAN === "0") return;
+    if (!this.started || this.isVoiceOnAir()) return;
+    this.tempoScanning = true;
+    // Sdílená knihovna: sken (ffmpeg) dělá jen jedna stanice — výsledek jde do info.json a druhá
+    // stanice ho jen čte. Když držitel zmizí, po 15 min sken převezme jiný broadcaster.
+    if (!(await tryLease(libraryLeasePath("tempo-scan"), 15 * 60_000, currentStationId()).catch(() => false))) {
+      this.tempoScanning = false;
+      return;
+    }
+    const healthOn = process.env.RADIO_TRACK_HEALTH !== "0";
+    try {
+      const ffmpeg = await lowPriorityFfmpeg(this.ffmpegPath);
+      // Hotové výsledky z PC (npm run analyze → analysis-import.json) se vezmou nejdřív.
+      const { importAnalysisFile } = await import("@/lib/analysis-import");
+      if ((await importAnalysisFile()) > 0) invalidateTrackCache();
+      const tracks = await listTracksWithAudio({ readyOnly: true });
+      let done = 0;
+      for (const t of tracks) {
+        if (done >= TEMPO_SCAN_PER_TRACK) break;
+        // Mezitím začal hlas (mikrofon, AI vstup, hlasovka) → zbytek až příště.
+        if (!this.started || this.isVoiceOnAir()) break;
+        if (this.tempoScanDone.has(t.uuid)) continue;
+        if (!t.processedAt) continue; // jen skladby s hotovým vysílacím souborem
+        const m = t.mixAnalysis;
+        const complete =
+          m && m.tempo !== undefined && !(m.tempo && m.tempo.v < 2) && m.energy !== undefined && m.energyV === ENERGY_VERSION && (!healthOn || t.health);
+        if (complete) {
+          this.tempoScanDone.add(t.uuid);
+          continue;
+        }
+        this.tempoScanDone.add(t.uuid);
+        const fp = await ensureBroadcastFile(t.uuid);
+        if (!fp) continue;
+        await getMixAnalysis(ffmpeg, fp, t.uuid);
+        if (healthOn) await checkTrackHealth(t.uuid, { ffmpegPath: ffmpeg });
+        done++;
+      }
+      if (done) invalidateTrackCache();
+    } catch {
+      // nevadí, příště
+    } finally {
+      this.tempoScanning = false;
+    }
+  }
+
+  /** Ve vysílání je hlas (mikrofon, hlasovka, AI vstup na podkresu, pauza na slovo). */
+  private isVoiceOnAir(): boolean {
+    return (
+      Boolean(this.mic?.active) ||
+      this.voiceClip !== null ||
+      this.talk !== null ||
+      this.voiceIntro !== null ||
+      this.breakState !== "none" ||
+      this.main?.kind === "talk" ||
+      this.main?.kind === "bed"
+    );
+  }
+
   private onTrackStarted(item: PreparedTrack): void {
+    // Se zpožděním: AI vstup / hlasovka na začátku skladby se mezitím rozjede a sken ji uvidí.
+    setTimeout(() => void this.scanTempos(), TEMPO_SCAN_DELAY_MS).unref?.();
     if (this.history[0] !== item.uuid) {
       this.history.unshift(item.uuid);
       if (this.history.length > HISTORY_LIMIT)
@@ -1906,22 +3109,27 @@ export class RadioEngine {
       };
     }
     delete this.brokenInfo[item.uuid];
-    {
-      const tag =
+    try {
+      const tempo = item.analysis?.tempo;
+      const req =
         item.source === "request"
-          ? c.magenta(" PŘÁNÍ")
-          : item.source === "rotation"
-            ? ""
-            : c.cyan(" ZAŘAZENO");
-      const details = [formatDuration(item.durationSec), this.transitionNote]
-        .filter(Boolean)
-        .join(" · ");
-      this.transitionNote = null;
-      radioLog(
-        c.green("▶"),
-        `${c.bold(item.meta.artist)} — ${item.meta.title}${tag}`,
-        details,
-      );
+          ? [...this.requestLog].reverse().find((r) => r.uuid === item.uuid)
+          : undefined;
+      const l = trackLine({
+        artist: item.meta.artist,
+        title: item.meta.title,
+        durationSec: item.durationSec,
+        bpm: tempo?.bpm ?? null,
+        bpmConf: tempo?.conf ?? null,
+        key: tempo?.key ?? null,
+        energy: item.analysis?.energy ?? null,
+        source: item.source,
+        requestedBy: req?.from ?? null,
+        resumedAtSec: item.offsetSec,
+      });
+      radioLog(c.green("▶"), l.text, l.detail);
+    } catch {
+      // konzole nesmí zdržet vysílání
     }
 
     // Schválené přání → věnování, které moderátor přečte a posluchači uvidí.
@@ -1934,24 +3142,20 @@ export class RadioEngine {
       if (req) {
         req.status = "played";
         req.playedAt = new Date().toISOString();
-        // Bez moderátora pustí hlasovku samo rádio — chvilku po začátku skladby (po přechodu).
+        // Připravená odpověď na hlasovku patří jen před skladbu — teď už ji nikdo nepoužije (jinak by mapa rostla).
+        this.voiceReplies.delete(req.id);
+        // Hlasovka sama do éteru nikdy (jen intro u přání schváleného člověkem, viz voiceIntroFor).
         if (this.introHandled.has(req.id)) {
           // Hlasovka i odpověď už zazněly před skladbou — teď jen hudba.
           this.introHandled.delete(req.id);
           voiceQueued = true;
-        } else if (req.autoApproved && req.hasVoice) {
-          voiceQueued = true;
-          const voiceId = req.id;
-          setTimeout(() => {
-            if (this.started && this.main?.uuid === item.uuid)
-              void this.playVoiceNote(voiceId);
-          }, 2500);
         }
-        if (req.from || req.message || req.hasVoice) {
+        const humanVoice = !!req.hasVoice && !req.autoApproved;
+        if (req.from || req.message || humanVoice) {
           dedication = {
             from: req.from,
             message: req.message,
-            ...(req.hasVoice ? { voiceId: req.id } : {}),
+            ...(humanVoice ? { voiceId: req.id } : {}),
           };
         }
       }
@@ -1983,6 +3187,9 @@ export class RadioEngine {
 
     void this.refillQueue()
       .then(() => this.persistRotation())
+      .catch((err: unknown) =>
+        console.warn("[radio] Doplnění fronty po startu skladby selhalo:", err instanceof Error ? err.message : err),
+      )
       .finally(() => void this.prepareNext());
   }
 
@@ -1994,15 +3201,27 @@ export class RadioEngine {
   }
 
   /** Nikdo neposlouchá → AI moderátor mlčí (nic negeneruje ani nepouští, šetří kredity). */
+  /** Někdo poslouchá — nebo moderátor smí mluvit i do prázdna (studio: „Jen když někdo poslouchá“ vypnuto). */
+  private lastListenerAt = 0;
   private hasListeners(): boolean {
-    return this.listenerCount > 0;
+    if (this.aiDj.config.onlyWithListeners === false) return true;
+    if (this.listenerCount > 0) {
+      this.lastListenerAt = Date.now();
+      return true;
+    }
+    // Přepnutí kvality streamu v přehrávači na chvíli odpojí posluchače (stará spojení pryč, nová ještě ne) —
+    // krátká „díra“ nesmí zrušit předávku směny ani vstup. 90 s tolerance.
+    return Date.now() - this.lastListenerAt < 90_000;
   }
 
   private onTrackStartedDj(item: PreparedTrack, voiceQueued: boolean): void {
     const label = this.djClipLabel;
     const clip = this.djClip;
     this.djClip = null;
-    this.advanceQuiz(item, !!clip && clip.forUuid === item.uuid && !voiceQueued);
+    // Vstup mohl zaznít už přes konec předchozí skladby (clip se tím uvolnil) — i to je „zaznělo“.
+    const airedEarly = this.djAiredEarlyFor === item.uuid;
+    this.djAiredEarlyFor = null;
+    this.advanceQuiz(item, (!!clip && clip.forUuid === item.uuid && !voiceQueued) || airedEarly);
     // Vstup připravený pro tuhle skladbu → přes její začátek (po přechodu).
     if (clip && clip.forUuid === item.uuid && !voiceQueued) {
       setTimeout(() => {
@@ -2022,25 +3241,32 @@ export class RadioEngine {
     const s = this.aiDj.config;
     this.djGap ??= this.aiDj.nextGap();
     // Předávka směny: na začátku první skladby po změně směny se moderátoři rozloučí / představí.
-    if (s.enabled && this.aiDj.isConfigured() && this.handleShiftChange(item))
+    if (
+      s.enabled &&
+      s.handover !== false &&
+      this.aiDj.isConfigured() &&
+      this.handleShiftChange(item)
+    )
       return;
     // Zprávy v celou: skladba začala chvíli před celou → vstup se zprávami k začátku té další.
     const airAt = this.nextTrackStartsAt();
     const clk = stationClock(airAt);
+    // Další je přání posluchače (s věnováním) → jeho uvedení má přednost; zprávy a souhrny počkají na další místo,
+    // jinak by přání zaniklo bez uvedení a posluchač by se ho nedočkal.
+    const reqNext = this.next?.source === "request";
     // Kolem celé: zazní mezi :56 a :07 (hodina = ta celá, ke které patří).
     const nearHour = clk.minute >= 56 || clk.minute <= 7;
     const hourOf = stationClock(new Date(airAt.getTime() + 10 * 60_000));
     const hourKey = `${hourOf.date} ${hourOf.hour}`;
-    const everyH = Math.max(
-      1,
-      Number(process.env.AI_DJ_NEWS_EVERY_H ?? 3) || 3,
-    );
+    const everyH = newsEveryH();
     if (
       s.enabled &&
       s.news &&
+      s.hourlyNews !== false &&
       nearHour &&
       hourOf.hour % everyH === 0 &&
       this.djHourlyKey !== hourKey &&
+      !reqNext &&
       this.quiz?.phase !== "open" &&
       !this.aiDj.shiftChangeWithin(airAt, HANDOVER_QUIET_MIN) &&
       this.aiDj.isConfigured() &&
@@ -2059,9 +3285,11 @@ export class RadioEngine {
     const sumHour = Number(process.env.AI_DJ_SUMMARY_HOUR ?? 20);
     if (
       s.enabled &&
+      s.dailySummary !== false &&
       Number.isFinite(sumHour) &&
       clk.hour === sumHour &&
       this.aiDj.summarySaidOn !== clk.date &&
+      !reqNext &&
       this.quiz?.phase !== "open" &&
       this.aiDj.isConfigured() &&
       this.canDjSpeak() &&
@@ -2078,11 +3306,12 @@ export class RadioEngine {
       return;
     }
     // Neděle večer: vítězové kvízového týdne (jednou za týden, AI_DJ_QUIZ_WINNERS_HOUR, výchozí 19 h).
-    const winners = s.enabled
+    const winners = s.enabled && s.quiz !== false
       ? this.activities.winnersDue(Number(process.env.AI_DJ_QUIZ_WINNERS_HOUR ?? 19) || 19)
       : null;
     if (
       winners &&
+      !reqNext &&
       !this.quiz &&
       !this.aiDj.shiftChangeWithin(airAt, HANDOVER_QUIET_MIN) &&
       this.aiDj.isConfigured() &&
@@ -2154,7 +3383,10 @@ export class RadioEngine {
       return false;
     };
     // Nikdo neposlouchá → směna se přepne potichu (nikdo pak netvrdí, že právě nastoupil).
-    if (!this.hasListeners()) return silently();
+    if (!this.hasListeners()) {
+      radioLog("🤖", c.dim(`Směna se přepnula potichu (nikdo neposlouchá): ${leaving.join(", ") || "—"} → ${arriving.join(", ") || "jen hudba"}`));
+      return silently();
+    }
     // Předávka zazní vždycky, když někdo poslouchá — nezávisle na rozestupu vstupů
     // i na denním přídělu kreditů. Čeká jen na živý mikrofon / pauzu na slovo
     // (nebo vyčerpaný měsíc) — to zkusí u další skladby, po 45 minutách přepne potichu.
@@ -2167,7 +3399,7 @@ export class RadioEngine {
     this.aiDj.setShiftNames(names, at.getTime());
     if (!leaving.length && !arriving.length) return false;
     // Hlasy podle aktuálních nastavení (stejné jméno = stejný hlas).
-    const all = this.aiDj.config.hosts ?? [];
+    const all = this.aiDj.radioHosts();
     const voiceOf = (n: string) =>
       all.find((h) => h.name === n && h.enabled !== false && h.voiceId)
         ?.voiceId;
@@ -2308,17 +3540,13 @@ export class RadioEngine {
         Math.random() < 0.5
           ? Math.min(8, seg.durationSec * 0.6) + getCrossfadeSec() * 0.5
           : undefined;
-      this.djClip = { id: seg.id, forUuid: next.uuid, outroSec: outro };
+      this.djClip = { id: seg.id, forUuid: next.uuid, outroSec: outro, durationSec: seg.durationSec };
       this.djClipLabel = seg.hosts.join(" & ") || null;
-      this.afterSegment(ctx.focus);
-      radioLog(
-        "🤖",
-        c.cyan(`AI vstup připraven (${ctx.focus})`),
-        seg.text.slice(0, 90),
-      );
+      this.deferAfterSegment(seg.id, ctx.focus);
+      radioLog("🤖", c.cyan("AI vstup čeká na další písničku"), `před: ${next.meta.artist} — ${next.meta.title}`.slice(0, 90) + (outro ? " · začne už přes přechod" : ""));
       return true;
     } catch (err) {
-      console.warn("[ai-dj]", err instanceof Error ? err.message : err);
+      radioLog("🤖", c.yellow("AI vstup se nepovedl — přeskočeno, hraje dál hudba"), (err instanceof Error ? err.message : String(err)).slice(0, 120));
       this.dropQuiz(round);
       return false;
     }
@@ -2339,21 +3567,30 @@ export class RadioEngine {
       )
       .slice(0, 2);
     const s = this.aiDj.config;
-    const focus =
+    // Moderátoři se vybírají před tématem — pokec jde jen se dvěma.
+    const hosts = this.aiDj.pickHosts(this.djFallbackName());
+    let focus: AiDjFocus =
       forceFocus ??
       // Přání posluchače má vždy přednost — AI ho uvede a poděkuje.
       (next?.source === "request" ? "request" : null) ??
       pickFocus(this.djRound++, {
-        news: s.news,
+        news: s.news && this.newsAllowed(this.nextTrackStartsAt()),
         weather: s.weather,
         hasNotes: notes.length > 0,
+        sport: s.sport !== false && Date.now() - this.lastSportAt > 90 * 60_000,
+        trivia: s.trivia !== false && !!next && !this.quiz,
+        invite: s.invite !== false,
         quiz:
+          s.quiz !== false &&
           !!next &&
           !this.quiz &&
           Date.now() - this.lastQuizAt > QUIZ_GAP_MIN * 60_000,
-        question: this.activities.questionDue(),
-        questionRead: this.activities.readDue(),
+        question: s.dayQuestion !== false && this.activities.questionDue(),
+        questionRead: s.dayQuestion !== false && this.activities.readDue(),
+        chat: !!next && this.chatAllowed(hosts, this.nextTrackStartsAt()),
       });
+    // Pokec ze studia bez dvojice na směně → běžná nálada.
+    if (focus === "chat" && new Set(hosts.map((h) => h.name)).size < 2) focus = "vibe";
     if (focus === "listeners") notes.forEach((n) => this.djUsedNotes.add(n.id));
     const req =
       next?.source === "request"
@@ -2363,12 +3600,12 @@ export class RadioEngine {
         : undefined;
     return {
       stationName: getStationConfig().name,
-      hosts: this.aiDj.pickHosts(this.djFallbackName()),
+      hosts,
       focus,
       justPlayed: justPlayed
         ? {
-            artist: justPlayed.artist,
-            title: justPlayed.title,
+            artist: spokenArtist(justPlayed.artist),
+            title: spokenTitle(justPlayed.title),
             album: justPlayed.album,
             year: justPlayed.year,
             genre: genreOf(justPlayed.uuid)?.genre ?? null,
@@ -2377,8 +3614,8 @@ export class RadioEngine {
         : null,
       next: next
         ? {
-            artist: next.meta.artist,
-            title: next.meta.title,
+            artist: spokenArtist(next.meta.artist),
+            title: spokenTitle(next.meta.title),
             album: next.meta.album,
             year: next.meta.year,
             genre: genreOf(next.uuid)?.genre ?? null,
@@ -2389,12 +3626,18 @@ export class RadioEngine {
         : null,
       listenerNotes:
         focus === "listeners"
-          ? notes.map((n) => ({ id: n.id, from: n.from, text: n.text }))
+          ? notes.map((n) => ({
+              id: n.id,
+              from: n.from,
+              text: n.text,
+              // Označený vzkaz nebo text, který neprojde kontrolou éteru, AI ignoruje.
+              flagged: n.flagged || !isAirSafe(n.text),
+            }))
           : [],
       recentHour: this.aiDj.plays
         .filter((p) => Date.now() - p.at < 3600_000)
         .reverse()
-        .map(({ artist, title }) => ({ artist, title })),
+        .map(({ artist, title }) => ({ artist: spokenArtist(artist), title: spokenTitle(title) })),
       nextArtistToday: next ? this.artistPlaysToday(next.meta.artist) : 0,
       stats: {
         listeners: this.listenerCount,
@@ -2424,7 +3667,53 @@ export class RadioEngine {
   }
 
   getAiDjState(): AiDjState {
+    // Návrh pro písničku, která už začala (nebo zmizela z fronty), neplatí.
+    const d = this.aiDj.currentDraft;
+    if (d && d.forUuid !== this.next?.uuid) this.aiDj.discardDraft(d.id);
     return this.aiDj.state();
+  }
+
+  /** Studio: schválit (případně upravený) návrh vstupu → namluvit a pustit na začátku další písničky, nebo zahodit. */
+  async aiDjDraft(input: {
+    id?: unknown;
+    lines?: unknown;
+    discard?: unknown;
+  }): Promise<{ ok: boolean; error?: string }> {
+    const id = typeof input.id === "string" ? input.id : "";
+    const draft = this.aiDj.currentDraft;
+    if (!draft || draft.id !== id) return { ok: false, error: "Návrh už neplatí." };
+    if (input.discard === true) {
+      this.aiDj.discardDraft(id);
+      return { ok: true };
+    }
+    const ffmpegPath = this.ffmpegPath;
+    if (!ffmpegPath) return { ok: false, error: "Chybí ffmpeg." };
+    if (!this.next || this.next.uuid !== draft.forUuid) {
+      this.aiDj.discardDraft(id);
+      return { ok: false, error: "Mezitím začala jiná písnička — návrh jsem zahodil, napiš nový." };
+    }
+    if (!this.canDjSpeak()) return { ok: false, error: "Teď mluví moderátor nebo je pauza." };
+    if (this.aiDj.isBusy) return { ok: false, error: "Připravuje se jiný vstup, zkus to za chvilku." };
+    const taken = this.aiDj.takeDraft(id, input.lines);
+    if (!taken) return { ok: false, error: "Návrh je prázdný." };
+    void (async () => {
+      try {
+        const seg = await this.aiDj.createSegment(taken.ctx, ffmpegPath, true, taken.pre);
+        if (this.next?.uuid !== taken.forUuid) {
+          radioLog("🤖", c.dim("Schválený vstup hotový, ale písnička mezitím začala — zahozen"));
+          return;
+        }
+        // Ruční vstup má přednost před automatickým, který se mezitím mohl připravit.
+        this.djClip = { id: seg.id, forUuid: taken.forUuid, durationSec: seg.durationSec };
+        this.djClipLabel = seg.hosts.join(" & ") || null;
+        this.resetDjGap();
+        this.deferAfterSegment(seg.id, taken.ctx.focus);
+        radioLog("🤖", c.cyan("Schválený AI vstup čeká na další písničku"), this.next ? `před: ${this.next.meta.artist} — ${this.next.meta.title}`.slice(0, 90) : undefined);
+      } catch (err) {
+        radioLog("🤖", c.yellow("Schválený AI vstup se nepovedl — přeskočeno, hraje dál hudba"), (err instanceof Error ? err.message : String(err)).slice(0, 120));
+      }
+    })();
+    return { ok: true };
   }
 
   async setAiDjSettings(input: unknown): Promise<AiDjState> {
@@ -2562,7 +3851,7 @@ export class RadioEngine {
           a.name && !a.flagged && !a.hidden &&
           (q.kind === "artist" ? artistGuessMatches(a.guess, q.artist) : a.year === right),
         )
-        .map(([voter, a]) => ({ voter, name: a.name }));
+        .map(([voter, a]) => ({ voter, name: a.name, net: a.net || null }));
       this.activities.award(winners);
     }
     return result;
@@ -2573,7 +3862,7 @@ export class RadioEngine {
   }
 
   /** Studio: odpovědi na otázku dne, tipy probíhajícího kvízu a žebříček. */
-  getActivityModeration(): ActivityModeration & {
+  getActivityModeration(opts: { limit?: unknown; offset?: unknown } = {}): ActivityModeration & {
     quiz: {
       kind: QuizKind;
       artist: string;
@@ -2585,7 +3874,7 @@ export class RadioEngine {
     const q = this.quiz;
     const right = q ? Number(/\d{4}/.exec(q.year)?.[0]) : 0;
     return {
-      ...this.activities.moderation(),
+      ...this.activities.moderation(opts),
       quiz: q
         ? {
             kind: q.kind,
@@ -2609,7 +3898,13 @@ export class RadioEngine {
   }
 
   /** Studio: skrýt odpověď / tip v kvízu, vyřadit hráče ze žebříčku. */
-  moderateActivity(input: { target?: unknown; id?: unknown; hidden?: unknown }): { ok: boolean; error?: string } {
+  moderateActivity(input: {
+    target?: unknown;
+    id?: unknown;
+    hidden?: unknown;
+    action?: unknown;
+  }): { ok: boolean; error?: string; count?: number } {
+    if (input.action === "hideAllFlagged") return { ok: true, count: this.activities.hideAllFlagged() };
     const id = typeof input.id === "string" ? input.id : "";
     const hidden = input.hidden !== false;
     let ok = false;
@@ -2630,8 +3925,55 @@ export class RadioEngine {
     return this.activities.answer(input);
   }
 
+  /**
+   * Běžné zprávy jen s odstupem: ne do 40 min po posledních a ne, když se blíží zprávy v celou
+   * (jinak v 17:53 zprávy a v 17:57 znovu).
+   */
+  private newsAllowed(airAt: Date): boolean {
+    if (Date.now() - this.lastNewsAt < 40 * 60_000) return false;
+    const clk = stationClock(airAt);
+    if (clk.minute >= 25 && (clk.hour + 1) % newsEveryH() === 0) return false;
+    if (clk.minute <= 10 && clk.hour % newsEveryH() === 0) return false;
+    return true;
+  }
+
+  /**
+   * Smí teď zaznít pokec dvou moderátorů? Stejná pravidla jako ostatní témata (kvíz, zprávy v celou,
+   * předávka) + perioda AI_DJ_CHAT_EVERY_MIN a rozpočet do 85 % dnešního přídělu (AiDj.chatBlocked).
+   */
+  private chatAllowed(hosts: { name: string }[], airAt: Date): boolean {
+    const s = this.aiDj.config;
+    const clk = stationClock(airAt);
+    // Zprávy v celou za chvíli (od :45 před zpravodajskou hodinou) → pokec by se s nimi tloukl.
+    const newsSoon =
+      !!s.news && s.hourlyNews !== false && clk.minute >= 45 && (clk.hour + 1) % newsEveryH() === 0;
+    const why = this.aiDj.chatBlocked(
+      hosts.map((h) => ({ name: h.name, voiceId: "" })),
+      {
+        quiz: !!this.quiz,
+        newsSoon,
+        shiftSoon: this.aiDj.shiftChangeWithin(airAt, CHAT_SHIFT_QUIET_MIN),
+      },
+    );
+    return why === null;
+  }
+
+  /** Vstupy čekající na odvysílání: id klipu → téma. Zapíše se až ve chvíli, kdy hlas opravdu začne. */
+  private pendingAfter = new Map<string, AiDjFocus>();
+
+  /**
+   * Co vstup „způsobí“ (otázka dne se otevře na webu, odpovědi se označí za přečtené…) se nesmí stát,
+   * dokud hlas nezazněl — vstup mohl čekat na další písničku nebo se po skipu vůbec nepustit.
+   */
+  private deferAfterSegment(id: string, focus: AiDjFocus): void {
+    if (this.pendingAfter.size >= 16) this.pendingAfter.delete(this.pendingAfter.keys().next().value!);
+    this.pendingAfter.set(id, focus);
+  }
+
   /** Povedený vstup → zapsat, co zaznělo (otázka dne položená / přečtená, vítězové vyhlášení). */
   private afterSegment(focus: AiDjFocus): void {
+    if (focus === "news" || focus === "hourly-news") this.lastNewsAt = Date.now();
+    if (focus === "sport") this.lastSportAt = Date.now();
     if (focus === "question") this.activities.markAsked();
     else if (focus === "question-read") this.activities.markRead();
     else if (focus === "quiz-winners") this.activities.markWinnersAnnounced();
@@ -2749,7 +4091,7 @@ export class RadioEngine {
    * mezi písničkami — na začátku té další (ne přes rozehranou skladbu).
    */
   async aiDjNow(
-    opts: { quiz?: QuizKind } = {},
+    opts: { quiz?: QuizKind; focus?: AiDjFocus; draft?: boolean } = {},
   ): Promise<{ ok: boolean; error?: string; pending?: boolean }> {
     const ffmpegPath = this.ffmpegPath;
     if (!ffmpegPath) return { ok: false, error: "Chybí ffmpeg." };
@@ -2767,6 +4109,11 @@ export class RadioEngine {
     }
     if (this.djClip && this.djClip.forUuid === this.next?.uuid)
       return { ok: false, error: "Vstup už je připravený na další písničku." };
+    if (
+      opts.focus === "chat" &&
+      new Set(this.aiDj.hostsAt(new Date(), this.djFallbackName()).map((h) => h.name)).size < 2
+    )
+      return { ok: false, error: "Pokec potřebuje dva moderátory na směně — teď je tu jen jeden." };
     if (opts.quiz && this.quiz) return { ok: false, error: "Kvíz už běží." };
     if (opts.quiz === "year" && this.next && !/\d{4}/.test(this.next.meta.year ?? ""))
       return {
@@ -2785,8 +4132,17 @@ export class RadioEngine {
         const ctx = await this.buildDjContext(
           this.nowPlaying,
           next,
-          opts.quiz ? "quiz" : undefined,
+          opts.quiz ? "quiz" : opts.focus,
         );
+        if (opts.draft && !opts.quiz) {
+          // Jen text ke schválení ve studiu — hlas až po „Namluvit“.
+          await this.aiDj.draftSegment(ctx, {
+            forUuid: next.uuid,
+            forLabel: `${next.meta.artist} — ${next.meta.title}`,
+          });
+          radioLog("🤖", c.dim("AI vstup ze studia: návrh čeká na schválení"));
+          return;
+        }
         if (opts.quiz) {
           round = this.beginQuiz(next, opts.quiz);
           if (!round) return;
@@ -2801,16 +4157,16 @@ export class RadioEngine {
           this.dropQuiz(round);
           return;
         }
-        this.djClip = { id: seg.id, forUuid: next.uuid };
+        this.djClip = { id: seg.id, forUuid: next.uuid, durationSec: seg.durationSec };
         this.djClipLabel = seg.hosts.join(" & ") || null;
-        this.afterSegment(ctx.focus);
+        this.deferAfterSegment(seg.id, ctx.focus);
         radioLog(
           "🤖",
-          c.cyan("AI vstup ze studia připraven na další písničku"),
-          seg.text.slice(0, 90),
+          c.cyan("AI vstup čeká na další písničku"),
+          `před: ${next.meta.artist} — ${next.meta.title}`.slice(0, 90),
         );
       } catch (err) {
-        console.warn("[ai-dj]", err instanceof Error ? err.message : err);
+        radioLog("🤖", c.yellow("AI vstup se nepovedl — přeskočeno, hraje dál hudba"), (err instanceof Error ? err.message : String(err)).slice(0, 120));
         this.dropQuiz(round);
       }
     })();
@@ -2861,14 +4217,14 @@ export class RadioEngine {
     offsetSec: number,
   ): Promise<PreparedTrack | null> {
     if (!this.ffmpegPath) return null;
-    const catalog = await getCatalog();
+    const catalog = await getCatalog().catch(() => new Map<string, CatalogEntry>());
     const entry = catalog.get(uuid);
     const track = entry ? null : await getTrack(uuid);
     if (!entry && !track) return null;
 
     const filepath = await ensureBroadcastFile(uuid);
     if (!filepath) {
-      console.warn(`[radio] Chybí audio, přeskakuji: ${uuid}`);
+      radioLog.warn(`Chybí zvukový soubor: ${entry ? `${entry.artist} — ${entry.title}` : (track?.title ?? uuid)}`, "skladba přeskočena a označena jako vadná");
       this.markBroken(uuid, "Chybí zvukový soubor");
       return null;
     }
@@ -2879,9 +4235,21 @@ export class RadioEngine {
         ? analysis.playEnd
         : await this.getPlayableDuration(uuid, filepath);
     const metaDuration = (entry?.durationSec ?? track?.duration ?? 0) || 0;
-    if (durationSec <= 0 || this.isCorrupt(durationSec, metaDuration)) {
-      console.warn(
-        `[radio] Poškozená skladba (${durationSec.toFixed(1)} s), přeskakuji: ${entry?.title ?? uuid}`,
+    if (durationSec <= 0) {
+      // Žádná sonda nevrátila délku (ffmpeg přetížený / dočasně nedostupný) — nemusí jít o vadný soubor:
+      // ve studiu vidět jako problém, ale rotace to zkusí znovu za RETRY_LATER_MS (prepareNext → retryLater).
+      radioLog.warn(
+        `Skladbu nejde změřit: ${entry ? `${entry.artist} — ${entry.title}` : uuid}`,
+        "přeskočena, zkusím ji později znovu",
+      );
+      this.durationCache.delete(uuid);
+      this.brokenInfo[uuid] = { reason: "Nejde zjistit délku (sonda selhala)", at: new Date().toISOString() };
+      return null;
+    }
+    if (this.isCorrupt(durationSec, metaDuration)) {
+      radioLog.warn(
+        `Poškozená skladba: ${entry ? `${entry.artist} — ${entry.title}` : uuid}`,
+        `${durationSec.toFixed(0)} s místo ${metaDuration.toFixed(0)} s · přeskočena a označena jako vadná`,
       );
       this.durationCache.delete(uuid);
       this.markBroken(
@@ -2896,8 +4264,31 @@ export class RadioEngine {
       offsetSec === 0 && analysis?.startAt && analysis.startAt > 0.3
         ? Math.min(analysis.startAt - 0.1, 3)
         : 0;
-    const deck = new PcmDeck(this.ffmpegPath, filepath, offsetSec + leadSec).start();
-    await deck.waitReady();
+    // Sladění tempa: je-li tempo o 2–5 % jiné než u hrající skladby, přehraje se tahle o tolik
+    // rychleji/pomaleji (výška zůstane) — pak jdou přechody doba na dobu. RADIO_TEMPO_SYNC=0 vypne.
+    let rate = 1;
+    const prevTempo = offsetSec === 0 && this.main?.kind === "track" ? this.main.analysis?.tempo : null;
+    const myTempo = analysis?.tempo;
+    if (
+      process.env.RADIO_TEMPO_SYNC !== "0" &&
+      prevTempo && myTempo &&
+      prevTempo.conf >= 1.8 && myTempo.conf >= 1.8
+    ) {
+      const d = Math.abs(prevTempo.bpm - myTempo.bpm) / Math.max(prevTempo.bpm, myTempo.bpm);
+      if (d > 0.02 && d <= 0.05) rate = prevTempo.bpm / myTempo.bpm;
+    }
+    const deck = new PcmDeck(this.ffmpegPath, filepath, offsetSec + leadSec, rate).start();
+    const ready = await deck.waitReady();
+    // Dekodér skončil bez jediného vzorku (nespustil se / soubor nejde dekódovat) — nehrát „prázdnou“ skladbu.
+    // Jen pomalý náběh (dekodér dál běží) se nechá hrát jako dřív.
+    if (!ready && deck.ended) {
+      deck.dispose();
+      radioLog.warn(
+        `Dekodér nenaběhl: ${entry ? `${entry.artist} — ${entry.title}` : uuid}`,
+        "přeskočena, zkusím ji později znovu",
+      );
+      return null;
+    }
 
     const meta: RadioNowPlaying = entry
       ? toPublic(entry)
@@ -2915,14 +4306,15 @@ export class RadioEngine {
       uuid,
       meta,
       path: filepath,
-      durationSec,
+      durationSec: durationSec / rate,
       offsetSec,
       deck,
       source,
       stinger: null,
-      analysis,
+      analysis: rate !== 1 && analysis ? scaleAnalysis(analysis, rate) : analysis,
       gain: loudnessGain(analysis?.lufs),
-      leadSec,
+      leadSec: leadSec / rate,
+      tempoPct: rate !== 1 && analysis ? (rate - 1) * 100 : undefined,
     };
   }
 
@@ -2957,10 +4349,39 @@ export class RadioEngine {
     return null;
   }
 
+  /** Konzole: řádek „další: …“ + jak se k ní přejde (odhad podle analýzy; skutečný přechod se vypíše při startu). */
+  private logNext(nxt: PreparedTrack): void {
+    try {
+      const m = this.main;
+      const how: string[] = [];
+      if (nxt.stinger) how.push("přes jingle");
+      else if (m?.kind === "track" && nxt.offsetSec === 0) {
+        if (getRadioTransition() === "cut") how.push("střih");
+        else {
+          const plan = planTransition(m.analysis, nxt.analysis, m.durationSec, getCrossfadeSec());
+          const beat = planBeatMix(m.analysis, nxt.analysis, m.durationSec, nxt.leadSec ?? 0, plan.overlapSec);
+          how.push(beat ? `na beat ${beat.bpm} BPM` : kindLabel(plan.kind));
+          if (nxt.tempoPct != null && Math.abs(nxt.tempoPct) >= 0.05) how.push(tempoPctText(nxt.tempoPct));
+          if (plan.overlapSec > 2.5 && keyClash(m.analysis?.tempo, nxt.analysis?.tempo))
+            how.push("krátký kvůli tónině");
+        }
+      } else how.push("běžný");
+      const dj = this.djClip;
+      if (dj?.outroSec && dj.forUuid === nxt.uuid) how.push("hlas přes přechod");
+      const l = nextLine({ artist: nxt.meta.artist, title: nxt.meta.title, how: how.join(", "), source: nxt.source });
+      radioLog("⏭", l.text, l.detail);
+    } catch {
+      // konzole nesmí zdržet vysílání
+    }
+  }
+
   private prepareNext(): Promise<void> {
     if (!this.started || this.next) return Promise.resolve();
     if (this.preparing) return this.preparing;
 
+    // Generace: hlídač může zaseknutou přípravu zahodit; její finally pak nesmí shodit novou.
+    const gen = ++this.prepareGen;
+    this.preparingStartedAt = Date.now();
     this.preparing = (async () => {
       for (
         let attempt = 0;
@@ -2979,7 +4400,9 @@ export class RadioEngine {
         );
         this.preparingUuid = null;
         if (!prepared) {
-          this.broken.add(candidate.uuid);
+          // Trvale vadné (chybí soubor, poškozené audio) už označil markBroken(); přechodné selhání
+          // (dekodér nenaběhl, sonda nic nevrátila) jen odloží skladbu na RETRY_LATER_MS.
+          if (!this.broken.has(candidate.uuid)) this.retryLater.set(candidate.uuid, Date.now() + RETRY_LATER_MS);
           continue;
         }
         if (!this.started || this.next) {
@@ -2995,24 +4418,40 @@ export class RadioEngine {
               this.midsongPlan.shift() ??
               randomMidsongInterval(this.midsongConfig);
             if (Math.random() <= this.midsongConfig.chance) {
-              prepared.stinger = await this.prepareStinger();
+              // Chyba jinglu nesmí zahodit připravenou skladbu (a nechat viset její dekodér) — hraje se bez něj.
+              prepared.stinger = await this.prepareStinger().catch((err: unknown) => {
+                console.warn("[radio] Příprava jinglu selhala — skladba půjde bez něj:", err instanceof Error ? err.message : err);
+                return null;
+              });
             }
           }
         }
+        // Během přípravy jinglu mohl další skladbu nastavit někdo jiný (studio „hrát další“,
+        // zahozená zaseknutá příprava) — nepřepsat ji (její dekodér by zůstal viset).
+        if (!this.started || this.next) {
+          this.disposePrepared(prepared);
+          return;
+        }
 
         this.next = prepared;
+        this.logNext(prepared);
         break;
       }
       await this.refillQueue();
       void this.persistRotation();
       this.emitStatus(true);
-    })().finally(() => {
-      this.preparing = null;
-      this.preparingUuid = null;
-      if (this.started && !this.next) {
-        setTimeout(() => void this.prepareNext(), 3_000);
-      }
-    });
+    })()
+      .catch((err: unknown) => {
+        console.warn("[radio] Příprava další skladby selhala:", err instanceof Error ? err.message : err);
+      })
+      .finally(() => {
+        if (gen !== this.prepareGen) return;
+        this.preparing = null;
+        this.preparingUuid = null;
+        if (this.started && !this.next) {
+          setTimeout(() => void this.prepareNext(), 3_000);
+        }
+      });
     return this.preparing;
   }
 
@@ -3023,7 +4462,7 @@ export class RadioEngine {
   async resetPlayStats(): Promise<{ ok: true; tracks: number }> {
     let n = 0;
     for (const [id, s] of Object.entries(this.playStats)) {
-      if (s.requests) this.playStats[id] = { requests: s.requests } as TrackPlayStats;
+      if (s.requests) this.playStats[id] = { plays: 0, lastPlayedAt: "", requests: s.requests } as TrackPlayStats;
       else delete this.playStats[id];
       n++;
     }
@@ -3039,7 +4478,14 @@ export class RadioEngine {
   }
 
   private async refillQueue(): Promise<void> {
-    const catalog = await getCatalog();
+    let catalog: Map<string, CatalogEntry>;
+    try {
+      catalog = await getCatalog();
+    } catch (err) {
+      // Knihovna ani snapshot nejdou načíst — frontu nechat, jak je (hraje, co v ní zbylo).
+      console.warn("[radio] Doplnění fronty selhalo:", err instanceof Error ? err.message : err);
+      return;
+    }
     const current =
       this.main?.kind === "track" ? this.main.uuid : this.nowPlaying?.uuid;
     const nextId = this.next?.uuid ?? this.preparingUuid;
@@ -3049,11 +4495,32 @@ export class RadioEngine {
       current,
       ...this.history,
     ].filter((id): id is string => Boolean(id));
+    const nowMs = Date.now();
+    for (const [id, until] of this.retryLater) if (until <= nowMs) this.retryLater.delete(id);
     const exclude = new Set(
-      [nextId, current, ...this.requests, ...this.broken].filter(
+      [nextId, current, ...this.requests, ...this.broken, ...this.retryLater.keys()].filter(
         (id): id is string => Boolean(id),
       ),
     );
+    // Víc stanic nad sdílenou knihovnou: co hraje / chystá jiná stanice, rotace teď nezařadí
+    // (station-airplay.ts). Jednou stanicí se nic nemění.
+    if (isAirplayGuardEnabled()) {
+      try {
+        const now = Date.now();
+        const started = this.trackStartedAt ? Date.parse(this.trackStartedAt) : null;
+        const mine: AirplayEntry[] = [];
+        if (current) mine.push({ uuid: current, until: airplayUntil(started, this.nowPlaying?.durationSec, now) });
+        if (nextId) {
+          const curLeft = started != null && this.nowPlaying?.durationSec ? Math.max(0, started + this.nowPlaying.durationSec * 1000 - now) : 0;
+          mine.push({ uuid: nextId, until: airplayUntil(now + curLeft, this.next?.durationSec, now + curLeft) });
+        }
+        await publishAirplay(mine);
+        const blocked = blockedByOtherStations(await readOtherAirplay(), currentStationId(), now);
+        for (const id of airplayExclusions(blocked, catalog.keys(), exclude)) exclude.add(id);
+      } catch {
+        // pojistka nesmí zdržet vysílání
+      }
+    }
     this.queue = fillRotationQueue(
       this.queue,
       catalog,
@@ -3078,6 +4545,106 @@ export class RadioEngine {
     }).catch((err: unknown) =>
       console.warn("[radio] Uložení stavu selhalo:", err),
     );
+    // Záchranná fronta (katalog + pořadí) — nejvýš jednou za 30 s.
+    this.snapshotWriter.request();
+  }
+
+  /** Obsah záchranné fronty: poslední známý katalog + pořadí (null = není co uložit). */
+  private async buildSnapshot() {
+    if (!this.started) return null;
+    const catalog = await getCatalog().catch(() => null);
+    if (!catalog?.size) return null;
+    const nextId = this.next?.source === "rotation" ? this.next.uuid : null;
+    const nextReq = this.next?.source === "request" ? this.next.uuid : null;
+    return buildQueueSnapshot({
+      nowPlayingUuid: this.main?.kind === "track" ? this.main.uuid : (this.nowPlaying?.uuid ?? null),
+      lastPlayedUuid: this.lastPlayedUuid,
+      queue: [...(nextId ? [nextId] : []), ...this.queue],
+      requests: [...(nextReq ? [nextReq] : []), ...this.requests],
+      history: this.history,
+      catalog: catalog.values(),
+    });
+  }
+
+  // ───────────────────────── hlídač vysílání (watchdog.ts) ─────────────────────────
+
+  watchdogProbe(now: number): WatchdogProbe {
+    const m = this.main;
+    // Tichá pasáž je v pořádku, když hraje skladba / podkres a dekodér dodává data (nepodtéká).
+    let legitQuiet = Boolean(this.mic?.active);
+    this.wdMainStalled = false;
+    if (m && (m.kind === "track" || m.kind === "bed" || m.kind === "talk") && !m.deck.ended) {
+      const sameDeck = this.wdDeck === m.deck;
+      const underruns = m.deck.underruns;
+      if (!sameDeck || underruns === this.wdUnderruns) legitQuiet = true;
+      else this.wdMainStalled = true;
+      this.wdDeck = m.deck;
+      this.wdUnderruns = underruns;
+    } else {
+      this.wdDeck = null;
+    }
+    return {
+      now,
+      active: this.started,
+      startedAt: this.broadcastStartedAt,
+      mixerFrame: this.frame,
+      // Uspaný líný enkodér nevysílá schválně — hlídač ho nesmí brát jako výpadek.
+      outputs: [...this.outputs]
+        .filter(([, o]) => o.running)
+        .map(([format, o]) => ({ format, lastBytesAt: o.lastBytesAt })),
+      lastAudibleAt: this.lastAudibleAt,
+      legitQuiet,
+      // Pauza nebo prázdná knihovna (čeká se na první skladby) = žádný výpadek programu.
+      lastProgramAt: this.breakState === "on" || this.libraryEmpty ? now : this.lastProgramAt,
+    };
+  }
+
+  watchdogRecover(kind: WatchdogIssueKind, staleMs: number): string {
+    const done: string[] = [];
+    const now = Date.now();
+    if (kind === "mixer") {
+      // Hodiny navázat na aktuální snímek (nedohánět) a nahodit časovač znovu.
+      this.clockStart = performance.now() - ((this.frame - secToFrames(LEAD_SEC)) / SAMPLE_RATE) * 1000;
+      this.armPump();
+      done.push("časovač mixeru znovu");
+    }
+    if (kind === "encoder" || kind === "mixer") {
+      for (const [format, o] of this.outputs) {
+        if (o.running && now - o.lastBytesAt > staleMs) {
+          this.restartOutput(format);
+          done.push(`enkodér ${format.toUpperCase()} znovu`);
+        }
+      }
+    }
+    if (kind === "silence" || kind === "no-program") {
+      invalidateTrackCache();
+      done.push("nové načtení katalogu");
+      const m = this.main;
+      // Dekodér hrající skladby podtéká (nedodává data) → přeskočit na další.
+      if (m && m.kind === "track" && this.wdMainStalled) {
+        this.skip(false);
+        done.push("přeskočení zaseknuté skladby");
+      }
+      if (this.preparing && now - this.preparingStartedAt > PREPARE_STUCK_MS) {
+        this.prepareGen++;
+        this.preparing = null;
+        this.preparingUuid = null;
+        done.push(`zahozena zaseknutá příprava (${Math.round((now - this.preparingStartedAt) / 1000)} s)`);
+      }
+      if (!this.next) {
+        void this.prepareNext();
+        done.push("příprava další skladby");
+      }
+    }
+    return done.join(", ");
+  }
+
+  async watchdogSaveState(): Promise<void> {
+    // Nenastartovaný engine nemá platný stav — nepřepisovat radio-state.json prázdnými hodnotami.
+    if (!this.started) return;
+    await this.persistRotation();
+    await this.snapshotWriter.flush();
+    await this.listenerStats.save().catch(() => {});
   }
 
   /** Vrátí nepoužitou připravenou skladbu zpět, odkud přišla. */
@@ -3097,6 +4664,11 @@ export class RadioEngine {
       return;
     }
     if (!this.main) return;
+    if (this.main.kind === "talk") {
+      // Přeskočení během vstupu na podkresu: bez jinglu rovnou hudba (hlas doběhne přes ni jako dřív).
+      this.talk?.jingle.deck.dispose();
+      this.talk = null;
+    }
     const main = this.main;
     const playedSec = (this.frame - main.startFrame) / SAMPLE_RATE;
     // Přeskočení v první polovině = signál pro AutoDJ, ať ji dává méně.
@@ -3130,7 +4702,7 @@ export class RadioEngine {
     if (this.preparing) await this.preparing;
     const prepared = await this.prepareTrack(uuid, "studio", 0);
     if (!prepared) {
-      console.warn(`[radio] Skladbu ${uuid} nelze připravit.`);
+      radioLog.warn(`Skladbu nelze připravit (${uuid.slice(0, 8)})`, "přeskočena");
       return false;
     }
     if (this.next) {
@@ -3147,9 +4719,13 @@ export class RadioEngine {
   }
 
   playNow(uuid: string): void {
-    void this.replaceNext(uuid).then((ok) => {
-      if (ok) this.skip(false);
-    });
+    void this.replaceNext(uuid)
+      .then((ok) => {
+        if (ok) this.skip(false);
+      })
+      .catch((err: unknown) =>
+        console.warn("[radio] Pustit hned selhalo:", err instanceof Error ? err.message : err),
+      );
   }
 
   async playNext(uuid: string): Promise<boolean> {
@@ -3186,7 +4762,11 @@ export class RadioEngine {
     if (!this.ffmpegPath) return;
     if (!this.next) await this.prepareNext();
     if (forceStinger && this.next && !this.next.stinger) {
-      this.next.stinger = await this.prepareStinger();
+      const target = this.next;
+      const st = await this.prepareStinger();
+      // Mezitím mohla skladba začít (nebo jít pryč) — jingle by pak nikdo neuvolnil.
+      if (st && this.next === target && !target.stinger) target.stinger = st;
+      else st?.deck.dispose();
     }
 
     const m = this.main;
@@ -3229,11 +4809,15 @@ export class RadioEngine {
   }
 
   testTransition(): void {
-    void this.seekToOutro(false);
+    void this.seekToOutro(false).catch((err: unknown) =>
+      console.warn("[radio] Test přechodu selhal:", err instanceof Error ? err.message : err),
+    );
   }
 
   testMidsong(): void {
-    void this.seekToOutro(true);
+    void this.seekToOutro(true).catch((err: unknown) =>
+      console.warn("[radio] Test jinglu selhal:", err instanceof Error ? err.message : err),
+    );
   }
 
   async removeFromQueue(uuid: string): Promise<boolean> {
@@ -3287,7 +4871,13 @@ export class RadioEngine {
     ) => {
       if (!id) return;
       const entry = catalog.get(id);
-      if (!entry) return;
+      if (!entry) {
+        // Připravená skladba mimo katalog stanice (studio ji pustilo s potvrzením) — ukázat i tak.
+        if (source === "prepared" && this.next?.uuid === id) {
+          items.push({ ...this.next.meta, source, ...(stinger ? { stingerBefore: true } : {}) });
+        }
+        return;
+      }
       items.push({
         ...toPublic(entry, source === "request"),
         source,
@@ -3302,7 +4892,97 @@ export class RadioEngine {
     for (const id of this.requests) add(id, "request");
     for (const id of this.queue) add(id, "rotation");
     this.annotateStudioQueue(items);
+    this.annotateTempo(items, catalog);
+    this.annotatePicks(items, catalog);
     return items;
+  }
+
+  /**
+   * Přehled ve studiu: proč skladba stojí ve frontě (blok, energie vs. cíl dne, tempo, interpret).
+   * Jen čte — nic nelosuje a frontu nemění. Přání posluchačů se nevysvětlují (badge stačí).
+   */
+  private annotatePicks(items: StudioQueueItem[], catalog: Map<string, CatalogEntry>): void {
+    const current = this.main?.kind === "track" ? this.main.uuid : this.nowPlaying?.uuid;
+    const before: string[] = [current, ...this.history].filter((id): id is string => Boolean(id));
+    items.forEach((it, i) => {
+      if (it.source !== "request") {
+        const recent = [...items.slice(0, i).map((x) => x.uuid).reverse(), ...before];
+        const pick = explainRotationPick(catalog, it.uuid, recent, new Date(it.startsAtMs ?? Date.now()));
+        if (pick) it.pick = pick;
+      }
+    });
+  }
+
+  /**
+   * Zdraví skladby ze studia: „allow“ = pustit do rotace i přes vážný problém, „block“ = povolení
+   * zrušit, „recheck“ = znovu změřit (ffmpeg v podprocesu, vysílání neblokuje; nový verdikt
+   * ruční povolení zruší). Vrací nový souhrn.
+   */
+  async trackHealthAction(
+    uuid: string,
+    action: "allow" | "block" | "recheck",
+  ): Promise<{ ok: boolean; health?: ReturnType<typeof healthSummary>; error?: string }> {
+    const info = await readTrackInfo(uuid);
+    if (!info) return { ok: false, error: "Skladba nenalezena." };
+    if (action === "recheck") {
+      const h = await checkTrackHealth(uuid, { force: true, ...(this.ffmpegPath ? { ffmpegPath: this.ffmpegPath } : {}) });
+      if (!h) return { ok: false, error: "Kontrola se nepovedla (chybí ffmpeg nebo soubor)." };
+    } else {
+      await setHealthOverride(uuid, action === "allow");
+    }
+    invalidateTrackCache();
+    const fresh = await readTrackInfo(uuid);
+    const summary = healthSummary(fresh?.health, fresh?.healthOverride);
+    // Vyřazená skladba nesmí čekat ve frontě; povolená se může vrátit při dalším doplnění.
+    if (summary?.blocked && this.queue.includes(uuid)) this.queue = this.queue.filter((id) => id !== uuid);
+    await this.refillQueue();
+    void this.persistRotation();
+    this.emitStatus(true);
+    radioLog(
+      "🩺",
+      c.cyan(`Zdraví skladby: ${info.artist} — ${info.title}`),
+      action === "allow" ? "ručně povoleno do rotace" : action === "block" ? "povolení zrušeno" : summary?.blocked ? "znovu zkontrolováno · vyřazeno" : "znovu zkontrolováno · hraje",
+    );
+    return { ok: true, health: summary };
+  }
+
+  /** Tempo a tónina právě hrající skladby (podle skutečně přehrávané, případně upravené verze). */
+  getNowTempo(): { bpm: number; sure: boolean; key?: string } | null {
+    const t = this.main?.kind === "track" ? this.main.analysis?.tempo : null;
+    if (!t) return null;
+    return { bpm: t.bpm, sure: t.conf >= 1.5, ...(t.key && t.key.conf >= 0.7 ? { key: keyLabel(t.key) } : {}) };
+  }
+
+  /** Do studiové fronty: BPM, tónina a odhad, jak půjde přechod z předchozí skladby. */
+  private annotateTempo(items: StudioQueueItem[], catalog: Map<string, CatalogEntry>): void {
+    let prev: { bpm: number; conf: number; key: { pc: number; minor: boolean; conf: number } | null } | null = (() => {
+      const t = this.main?.kind === "track" ? this.main.analysis?.tempo : null;
+      return t ? { bpm: t.bpm, conf: t.conf, key: t.key ?? null } : null;
+    })();
+    for (const it of items) {
+      const e = catalog.get(it.uuid);
+      if (!e || e.bpm == null) {
+        prev = null;
+        continue;
+      }
+      it.bpm = e.bpm;
+      it.tempoSure = e.bpmConf >= 1.5;
+      if (e.key && e.key.conf >= 0.7) it.key = keyLabel(e.key);
+      if (prev && prev.conf >= 1.3 && e.bpmConf >= 1.3) {
+        const d = Math.abs(prev.bpm - e.bpm) / Math.max(prev.bpm, e.bpm);
+        const sure = prev.conf >= 1.5 && e.bpmConf >= 1.5;
+        it.mixHint = sure && d <= 0.03 ? "beat" : sure && d <= 0.05 ? "tempo" : "none";
+        if (
+          keyClash(
+            { key: prev.key } as Parameters<typeof keyClash>[0],
+            { key: e.key } as Parameters<typeof keyClash>[1],
+          )
+        )
+          it.keyClash = true;
+      }
+      // Skladba bude přehrána ve svém tempu, nebo v tempu předchozí, když se upraví.
+      prev = it.mixHint === "tempo" && prev ? { ...prev, key: e.key } : { bpm: e.bpm, conf: e.bpmConf, key: e.key };
+    }
   }
 
   /**
@@ -3383,6 +5063,8 @@ export class RadioEngine {
     if (this.genreBusy || !this.aiDj.isConfigured()) return;
     this.genreBusy = true;
     try {
+      // genres.json je společný pro sdílenou knihovnu — AI dotazy dělá jen jedna stanice.
+      if (!(await tryLease(libraryLeasePath("genres"), 25 * 60_000, currentStationId()).catch(() => false))) return;
       await loadGenres();
       const missing = (await listTracks({ readyOnly: true }))
         .filter((t) => !genreOf(t.uuid))
@@ -3399,6 +5081,8 @@ export class RadioEngine {
       });
       if (Object.keys(add).length) {
         await saveGenres(add);
+        // Nový žánr může skladbu přesunout na jinou stanici (sdílená knihovna).
+        invalidateTrackCache();
         radioLog(
           "🎼",
           c.dim(`žánry doplněny: ${Object.keys(add).length} skladeb`),
@@ -3545,11 +5229,18 @@ export class RadioEngine {
   }
 
   async getLibraryStats(): Promise<LibraryStats> {
-    const tracks = await listTracks();
-    const rows: LibraryStatsRow[] = tracks.map((t) => {
+    const all = await listTracks();
+    // Sdílená knihovna: počty, hodiny a duplicity jen ze skladeb této stanice; řádky (přehrání,
+    // tempo, zdraví) pro celou knihovnu s příznakem onStation — studio ukazuje celou knihovnu.
+    const membership = await stationMembership(all).catch(() => null);
+    const station = currentStationId();
+    const onStation = (t: (typeof all)[number]) => (membership ? membership.allows(t, station) : true);
+    const tracks = all.filter(onStation);
+    const rows: LibraryStatsRow[] = all.map((t) => {
       const s = this.playStats[t.uuid];
       const failed = t.status === "failed";
       return {
+        onStation: onStation(t),
         uuid: t.uuid,
         title: t.title,
         artist: t.artist,
@@ -3557,20 +5248,30 @@ export class RadioEngine {
         plays: s?.plays ?? 0,
         lastPlayedAt: s?.lastPlayedAt || null,
         lufs: t.mixAnalysis?.lufs ?? null,
+        bpm: t.mixAnalysis?.tempo?.bpm ?? null,
+        tempoSure: (t.mixAnalysis?.tempo?.conf ?? 0) >= 1.5,
+        key:
+          t.mixAnalysis?.tempo?.key && t.mixAnalysis.tempo.key.conf >= 0.7
+            ? keyLabel(t.mixAnalysis.tempo.key)
+            : null,
         broken:
           this.brokenInfo[t.uuid] ??
           (failed
             ? { reason: t.error ?? "Stažení selhalo", at: t.updatedAt }
             : null),
+        health: healthSummary(t.health, t.healthOverride),
       };
     });
+    // Po resetu statistik zůstávají záznamy jen s `requests` (bez plays) → bez ?? 0 vyšlo NaN („null“).
     const totalPlays = Object.values(this.playStats).reduce(
-      (a, s) => a + s.plays,
+      (a, s) => a + (s.plays ?? 0),
       0,
     );
+    // Starší skladby nemusí mít v info.json délku — počítají se jako běžných 210 s (stejně jako plánovač).
     const libraryHours =
-      tracks.reduce((a, t) => a + (t.playDuration ?? t.duration ?? 0), 0) /
-      3600;
+      tracks
+        .filter((t) => t.status === "ready")
+        .reduce((a, t) => a + (t.playDuration || t.duration || 210), 0) / 3600;
     const groups = new Map<string, DuplicateTrack[]>();
     for (const t of tracks) {
       if (t.status !== "ready") continue;
@@ -3590,7 +5291,14 @@ export class RadioEngine {
     const duplicates = [...groups.values()]
       .filter((g) => g.length > 1)
       .map((g) => g.sort((a, b) => a.createdAt.localeCompare(b.createdAt)));
-    return { rows, totalPlays, libraryHours, duplicates };
+    return {
+      rows,
+      totalPlays,
+      libraryHours,
+      duplicates,
+      stationTracks: tracks.filter((t) => t.status === "ready").length,
+      sharedTracks: all.filter((t) => t.status === "ready").length,
+    };
   }
 
   // ───────────────────────── requesty ─────────────────────────
@@ -3610,9 +5318,23 @@ export class RadioEngine {
     ].filter((id): id is string => Boolean(id));
   }
 
-  /** Celá knihovna pro stránku posluchačů. */
+  /**
+   * Celá knihovna pro stránku posluchačů. Rok právě hrající / další skladby (a skladby v kvízu)
+   * se neposílá — kvíz „rok skladby“ nesmí jít vyčíst z knihovny; u nich ani blokace přání
+   * (jinak by knihovna prozradila, co jde na řadu).
+   */
   async getLibrary() {
-    return getLibraryList(this.blockedForRequest());
+    const live = [this.nowPlaying?.uuid, this.next?.uuid, this.preparingUuid].filter(
+      (u): u is string => typeof u === "string" && !!u,
+    );
+    const year = this.hiddenYearUuid();
+    const artist = this.hiddenArtistUuid();
+    return getLibraryList(this.blockedForRequest(), {
+      hideYear: year ? [...live, year] : live,
+      hideArtist: artist ? [artist] : [],
+      hiddenLabel: QUIZ_HIDDEN,
+      alwaysRequestable: live,
+    });
   }
 
   async getRequestableTracks(search?: string, limit = 40) {
@@ -3624,7 +5346,8 @@ export class RadioEngine {
   }
 
   /**
-   * Moderátor nerozhodl včas → přání se schválí samo (RADIO_REQUEST_AUTO_APPROVE_MIN).
+   * Moderátor nerozhodl včas → TEXTOVÉ přání se schválí samo (RADIO_REQUEST_AUTO_APPROVE_MIN).
+   * Přání s hlasovkou / označené (flagged) čeká jen na člověka.
    * Když schválit nejde (skladba hrála, plná fronta), po 30 min propadne.
    */
   private expireRequests(): void {
@@ -3634,6 +5357,9 @@ export class RadioEngine {
       for (const r of this.requestLog) {
         if (
           r.status === "pending" &&
+          // Hlasovku ani přání se sprostým slovem nikdy neschvalovat samo — jen člověk ve studiu.
+          !r.hasVoice &&
+          !r.flagged &&
           !this.autoApproving.has(r.id) &&
           Date.parse(r.createdAt) < autoCutoff
         ) {
@@ -3648,6 +5374,9 @@ export class RadioEngine {
                   ),
                 );
             })
+            .catch((err: unknown) =>
+              console.warn("[radio] Automatické schválení přání selhalo:", err instanceof Error ? err.message : err),
+            )
             .finally(() => this.autoApproving.delete(r.id));
         }
       }
@@ -3669,6 +5398,8 @@ export class RadioEngine {
   }
 
   private autoApproving = new Set<string>();
+  /** Přání, jejichž hlasovka se právě ukládá (id → uuid skladby) — drží místo v limitu. */
+  private reservedRequests = new Map<string, string>();
 
   private get pendingRequests(): ListenerRequest[] {
     return this.requestLog.filter((r) => r.status === "pending");
@@ -3683,6 +5414,10 @@ export class RadioEngine {
   }): Promise<{
     ok: boolean;
     error?: string;
+    /** HTTP stav pro chybu hlasovky (429 = fronta zpracování plná, 503 = složka plná). */
+    code?: number;
+    /** Hlasovka došla ke zpracování — neúspěch se i tak počítá do limitu IP. */
+    voiceTried?: boolean;
     id?: string;
     status?: RequestStatus;
     position?: number;
@@ -3697,9 +5432,12 @@ export class RadioEngine {
     if (!entry) {
       return { ok: false, error: "Tuhle skladbu v knihovně nemáme." };
     }
+    // Kontroly + rezervace místa synchronně (bez await mezi nimi) — souběžné požadavky
+    // nesmí obejít strop ani duplicitu, zatímco se ukládá hlasovka.
     if (
       this.pendingRequests.some((r) => r.uuid === uuid) ||
-      this.requests.includes(uuid)
+      this.requests.includes(uuid) ||
+      [...this.reservedRequests.values()].includes(uuid)
     ) {
       return {
         ok: false,
@@ -3712,7 +5450,10 @@ export class RadioEngine {
         error: "Tahle hrála nedávno nebo jde na řadu. Zkus jinou.",
       };
     }
-    if (this.pendingRequests.length >= MAX_PENDING_REQUESTS) {
+    if (
+      this.pendingRequests.length + this.reservedRequests.size >=
+      MAX_PENDING_REQUESTS
+    ) {
       return {
         ok: false,
         error: "Moderátor má teď hodně přání ke schválení, zkus to za chvíli.",
@@ -3740,15 +5481,18 @@ export class RadioEngine {
       createdAt: new Date().toISOString(),
     };
 
-    // Hlasovku nejde cenzurovat — o tom, jestli zazní, rozhoduje moderátor.
+    // Hlasovku nejde cenzurovat — o tom, jestli zazní, rozhoduje vždy člověk ve studiu.
     if (input.voice) {
       if (!this.ffmpegPath)
-        return { ok: false, error: "Hlasovky teď nejdou zpracovat." };
+        return { ok: false, error: "Hlasovky teď nejdou zpracovat.", code: 503 };
+      // Rezervace hned (synchronně před prvním await) — drží místo v limitu i proti duplicitě.
+      this.reservedRequests.set(request.id, uuid);
       try {
         const saved = await saveVoiceNote(
           request.id,
           input.voice,
           this.ffmpegPath,
+          { listener: true },
         );
         request.hasVoice = true;
         request.voiceSec = Math.round(saved.durationSec);
@@ -3759,6 +5503,23 @@ export class RadioEngine {
             err instanceof Error
               ? err.message
               : "Hlasovku se nepodařilo uložit.",
+          code: err instanceof VoiceNoteError ? err.status : 400,
+          voiceTried: true,
+        };
+      } finally {
+        this.reservedRequests.delete(request.id);
+      }
+      // Během ukládání mohl strop / duplicitu zaplnit někdo jiný bez hlasovky — zkontrolovat znovu.
+      if (
+        this.pendingRequests.some((r) => r.uuid === uuid) ||
+        this.requests.includes(uuid) ||
+        this.pendingRequests.length >= MAX_PENDING_REQUESTS
+      ) {
+        void removeVoiceNote(request.id);
+        return {
+          ok: false,
+          error: "Tuhle si už někdo přeje — počkej, až zazní.",
+          voiceTried: true,
         };
       }
     }
@@ -3779,31 +5540,29 @@ export class RadioEngine {
         .join(" · "),
     );
 
-    // AI moderátor má kredity a směnu → přání se schválí hned samo
-    // (sprosté jméno / vzkaz / hlasovka čeká na člověka).
-    let transcript: string | null = null;
-    let autoOk = !request.flagged && this.aiCanTakeRequests();
-    if (autoOk && request.hasVoice) {
-      transcript = await this.aiDj
-        .transcribe(voiceNotePath(request.id) ?? "")
-        .catch(() => null);
-      autoOk = !!transcript && !censor(transcript).flagged;
-    }
-    if (!isRequestModerationEnabled() || autoOk) {
-      const decided = await this.decideRequest(request.id, true, autoOk);
+    // Bez moderace / AI moderátor má kredity a směnu → TEXTOVÉ přání se schválí hned samo.
+    // Hlasovka i sprosté jméno / vzkaz čeká vždy na člověka (bez přepisu — STT až po schválení).
+    const canAuto = !request.flagged && !request.hasVoice;
+    const moderationOff = !isRequestModerationEnabled();
+    if (canAuto && (moderationOff || this.aiCanTakeRequests())) {
+      const decided = await this.decideRequest(request.id, true, true);
       if (!decided.ok) {
-        if (!autoOk) return decided;
+        if (moderationOff) {
+          // Bez moderace to dřív hned vrátilo chybu — přání ze seznamu zase pryč.
+          const i = this.requestLog.indexOf(request);
+          if (i >= 0 && request.status === "pending") this.requestLog.splice(i, 1);
+          return decided;
+        }
         // Automaticky to nešlo (plná fronta…) → necháme na moderátorovi.
         void this.persistRotation();
         this.emitStatus(true);
-      } else if (autoOk) {
+      } else {
         radioLog(
           "✔",
           c.cyan(
-            `Přání schváleno automaticky (AI): ${entry.artist} — ${entry.title}`,
+            `Přání schváleno automaticky${moderationOff ? "" : " (AI)"}: ${entry.artist} — ${entry.title}`,
           ),
         );
-        this.prepareVoiceReply(request, transcript);
       }
     } else {
       void this.persistRotation();
@@ -3841,6 +5600,17 @@ export class RadioEngine {
     if (request.status !== "pending") {
       return { ok: false, error: "O tomhle přání už je rozhodnuto." };
     }
+    // Automaticky jen čisté textové přání — stejná kontrola finálního textu jako jinde (censor + odkaz).
+    if (approve && auto) {
+      const texts = [request.from ?? "", request.message ?? ""];
+      if (
+        request.hasVoice ||
+        request.flagged ||
+        texts.some((t) => containsLink(t) || censor(t).flagged)
+      ) {
+        return { ok: false, error: "Tohle přání musí schválit moderátor." };
+      }
+    }
 
     if (approve) {
       const blocked = this.blockedForRequest(request.id);
@@ -3868,6 +5638,8 @@ export class RadioEngine {
     request.status = approve ? "approved" : "rejected";
     request.decidedAt = new Date().toISOString();
     if (auto) request.autoApproved = true;
+    // Schválil moderátor přání s hlasovkou → odpověď AI se připraví hned (hlasovka → odpověď → písnička).
+    else if (approve && request.hasVoice) this.prepareVoiceReply(request, null);
     void this.persistRotation();
     this.emitStatus(true);
     return { ok: true };
@@ -3949,8 +5721,9 @@ export class RadioEngine {
     const fadeSec = getCrossfadeSec();
     const timing = getTransitionPreviewTiming(durA, durB, fadeSec);
 
-    const previewDir = path.join(getDownloadsDir(), "_preview");
+    const previewDir = path.join(getDataDir(), "_preview");
     await mkdir(previewDir, { recursive: true });
+    void prunePreviewDir(previewDir); // lazy úklid starých náhledů (max 1× / h)
     const outPath = path.join(previewDir, `${randomUUID()}.mp3`);
 
     try {

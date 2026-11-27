@@ -1,6 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import {
+  addStation,
+  readPushStations,
+  removeStation,
+  shouldUnsubscribeBrowser,
+  writePushStations,
+} from "@/lib/push-stations";
 
 type State = "loading" | "unsupported" | "ios-install" | "denied" | "off" | "on";
 
@@ -15,6 +22,17 @@ function keyBytes(b64url: string): Uint8Array<ArrayBuffer> {
 async function registration(): Promise<ServiceWorkerRegistration | null> {
   if (!("serviceWorker" in navigator)) return null;
   return (await navigator.serviceWorker.getRegistration("/")) ?? null;
+}
+
+/** Service worker si pamatuje, na kterých stanicích je zařízení přihlášené (push je bez obsahu). */
+function tellWorker(reg: ServiceWorkerRegistration, on: boolean): void {
+  const d = document.documentElement.dataset;
+  if (!d.station) return;
+  reg.active?.postMessage({ type: "push-station", id: d.station, param: d.stationParam ?? null, on });
+}
+
+function currentStation(): string {
+  return document.documentElement.dataset.station || "default";
 }
 
 /** „Upozornit, když začne kvíz“ — Web Push (na iPhonu jen v aplikaci přidané na plochu). */
@@ -45,6 +63,10 @@ export function QuizNotify() {
         }
         const sub = await reg.pushManager.getSubscription();
         setState(sub ? "on" : "off");
+        if (sub) {
+          writePushStations(addStation(readPushStations(), currentStation()));
+          tellWorker(reg, true);
+        }
       })().catch(() => setState("unsupported"));
     }, 0);
     return () => clearTimeout(t);
@@ -64,8 +86,13 @@ export function QuizNotify() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ endpoint: sub.endpoint, off: true }),
           }).catch(() => {});
-          await sub.unsubscribe();
+          // Předplatné prohlížeče je sdílené mezi stanicemi: zrušit ho jen tehdy, když jinde nezbyl odběr.
+          const stations = readPushStations();
+          const id = currentStation();
+          writePushStations(removeStation(stations, id));
+          if (shouldUnsubscribeBrowser(stations, id)) await sub.unsubscribe();
         }
+        tellWorker(reg, false);
         setState("off");
         return;
       }
@@ -91,6 +118,8 @@ export function QuizNotify() {
         await sub.unsubscribe().catch(() => {});
         throw new Error(data.error ?? "Upozornění se nepodařilo zapnout.");
       }
+      writePushStations(addStation(readPushStations(), currentStation()));
+      tellWorker(reg, true);
       setState("on");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Upozornění se nepodařilo zapnout.");

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRadio } from "@/components/RadioProvider";
+import { levelToPct, shouldUpdateLevel } from "@/lib/client-resilience";
 
 type MicState = "off" | "connecting" | "live" | "error";
 
@@ -108,7 +109,6 @@ export function MicPanel() {
   const [state, setState] = useState<MicState>("off");
   const [error, setError] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
-  const [level, setLevel] = useState(0);
   const [duckDb, setDuckDb] = useState(-14);
   const [micGainDb, setMicGainDb] = useState(0);
 
@@ -117,6 +117,7 @@ export function MicPanel() {
   const streamRef = useRef<MediaStream | null>(null);
   const mutedRef = useRef(false);
   const levelRef = useRef(0);
+  const barRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -146,24 +147,80 @@ export function MicPanel() {
     streamRef.current = null;
     void ctxRef.current?.close();
     ctxRef.current = null;
-    setLevel(0);
+    levelRef.current = 0;
+    if (barRef.current) barRef.current.style.width = "0%";
     setState((s) => (s === "error" ? s : "off"));
   }, []);
 
   useEffect(() => stop, [stop]);
 
-  // Měřák úrovně — aktualizace ~12× za sekundu stačí.
+  // Měřák úrovně — mimo React: DOM se mění přímo z rAF (max ~15×/s, jen při znatelné změně),
+  // takže se panel kvůli úrovni vůbec nepřekresluje.
   useEffect(() => {
     if (state !== "live") return;
-    const timer = setInterval(() => setLevel(levelRef.current), 80);
-    return () => clearInterval(timer);
+    let raf = 0;
+    let lastPct = 0;
+    let lastAt = 0;
+    const tick = (now: number) => {
+      raf = requestAnimationFrame(tick);
+      const bar = barRef.current;
+      if (!bar) return;
+      const pct = levelToPct(levelRef.current);
+      if (!shouldUpdateLevel(lastPct, pct, now, lastAt)) return;
+      lastPct = pct;
+      lastAt = now;
+      bar.style.width = `${pct}%`;
+      bar.className = `h-full transition-[width] duration-75 ${pct > 90 ? "bg-[var(--accent)]" : "bg-[var(--ink)]"}`;
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
   }, [state]);
+
+  // iOS Safari: AudioContext po přerušení (hovor, zamčení, jiná záložka) skončí v „suspended“/„interrupted“.
+  const resumeCtx = useCallback(() => {
+    const ctx = ctxRef.current;
+    if (!ctx) return;
+    try {
+      if (ctx.state !== "running") void ctx.resume().catch(() => {});
+    } catch {
+      // resume není dostupné
+    }
+  }, []);
+
+  useEffect(() => {
+    if (state !== "live") return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") resumeCtx();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("pageshow", resumeCtx);
+    window.addEventListener("focus", resumeCtx);
+    const ctx = ctxRef.current;
+    ctx?.addEventListener("statechange", resumeCtx);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("pageshow", resumeCtx);
+      window.removeEventListener("focus", resumeCtx);
+      ctx?.removeEventListener("statechange", resumeCtx);
+    };
+  }, [state, resumeCtx]);
 
   async function start() {
     setError(null);
     setState("connecting");
     // Odposlech streamu by se ozýval se zpožděním do mikrofonu.
     if (playing) pause();
+
+    // iOS Safari: AudioContext musí vzniknout a „resume“ proběhnout synchronně v gestu (klik),
+    // před prvním await — po getUserMedia/fetch už by ho Safari nechal ztlumený.
+    try {
+      void ctxRef.current?.close();
+      const created = new AudioContext();
+      ctxRef.current = created;
+      void created.resume().catch(() => {});
+    } catch {
+      ctxRef.current = null;
+    }
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -202,8 +259,9 @@ export function MicPanel() {
       };
       sendSettings(duckDb, micGainDb);
 
-      const ctx = new AudioContext();
-      ctxRef.current = ctx;
+      const ctx = ctxRef.current;
+      if (!ctx) throw new Error("Mikrofon se nepodařilo zapnout.");
+      resumeCtx();
       const source = ctx.createMediaStreamSource(stream);
       const processor = ctx.createScriptProcessor(2048, 1, 1);
       const sink = ctx.createGain();
@@ -242,8 +300,6 @@ export function MicPanel() {
     setMuted(mutedRef.current);
   }
 
-  const levelDb = level > 0 ? 20 * Math.log10(level) : -90;
-  const levelPct = Math.max(0, Math.min(100, ((levelDb + 60) / 60) * 100));
   const live = state === "live";
 
   return (
@@ -292,10 +348,7 @@ export function MicPanel() {
       {live ? (
         <div className="mt-4" aria-hidden>
           <div className="h-2 bg-[var(--line)]">
-            <div
-              className={`h-full transition-[width] duration-75 ${levelDb > -6 ? "bg-[var(--accent)]" : "bg-[var(--ink)]"}`}
-              style={{ width: `${levelPct}%` }}
-            />
+            <div ref={barRef} className="h-full bg-[var(--ink)] transition-[width] duration-75" style={{ width: "0%" }} />
           </div>
         </div>
       ) : null}

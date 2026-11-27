@@ -1,30 +1,30 @@
 import { brokerFetch } from "@/lib/radio-broker";
 import { createLimiter, listenerKeys } from "@/lib/listener-keys";
+import { readBodyCapped } from "@/lib/fivem-report";
+import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+const NO_STORE = { "Cache-Control": "no-store" };
+
 const limited = createLimiter(10);
 
-function siteOrigin(request: Request): string | undefined {
-  const host = (request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "")
-    .split(",")[0]!
-    .trim();
-  return /^[a-z0-9.-]+(:\d+)?$/i.test(host) && !/^(localhost|127\.)/.test(host) ? `https://${host}` : undefined;
-}
-
 /** Veřejný klíč pro přihlášení k upozorněním (VAPID). */
-export async function GET() {
+async function handleGET() {
   const res = await brokerFetch("/push");
   const data = await res.json().catch(() => ({ error: "Rádio je offline." }));
-  return Response.json(data, { status: res.status });
+  return Response.json(data, { status: res.status, headers: NO_STORE });
 }
 
 /** Přihlásit / odhlásit upozornění na kvíz: {endpoint, off?}. */
-export async function POST(request: Request) {
+async function handlePOST(request: Request) {
   let body: { endpoint?: unknown; off?: unknown };
+  const raw = await readBodyCapped(request, 16 * 1024).catch(() => null);
+  if (raw === null) return Response.json({ ok: false, error: "Moc velký požadavek." }, { status: 413 });
   try {
-    body = (await request.json()) as typeof body;
+    const parsed: unknown = JSON.parse(raw);
+    body = parsed && typeof parsed === "object" ? (parsed as typeof body) : {};
   } catch {
     return Response.json({ ok: false, error: "Neplatný JSON." }, { status: 400 });
   }
@@ -38,10 +38,12 @@ export async function POST(request: Request) {
     body: JSON.stringify({
       endpoint: body.endpoint,
       off: body.off === true,
-      // Kontakt pro push služby (VAPID „sub“) — veřejná adresa webu (za nginx proxy z hlaviček).
-      site: siteOrigin(request),
     }),
   });
   const data = await res.json().catch(() => ({ ok: false, error: "Rádio je offline." }));
   return Response.json(data, { status: res.status });
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const GET = withStation(handleGET);
+export const POST = withStation(handlePOST);

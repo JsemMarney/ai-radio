@@ -43,6 +43,15 @@ for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":8000" ^| findstr "LISTENING
   taskkill /PID %%a /F >nul 2>&1
 )
 
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":8789" ^| findstr "LISTENING"') do (
+  echo Zastavuji stary broadcaster stanice barz na portu 8789 ^(PID: %%a^)...
+  taskkill /PID %%a /F >nul 2>&1
+)
+
+if exist "stations\barz\data\.radio-broadcast.lock" (
+  del /f /q "stations\barz\data\.radio-broadcast.lock" >nul 2>&1
+)
+
 if exist "downloads\.radio-broadcast.lock" (
   del /f /q "downloads\.radio-broadcast.lock" >nul 2>&1
 )

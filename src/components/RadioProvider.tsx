@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -18,17 +19,48 @@ import type {
 import { buildProgramSchedule, pickNextScheduleTrack, sliceScheduleForDisplay } from "@/lib/program-schedule";
 import { STREAM_URL } from "@/lib/types";
 import type { PublicQuiz } from "@/lib/radio-engine";
+import { COVER_LG_SIZES, COVER_LG_WIDTHS, coverSrcSetWidths, coverUrl } from "@/lib/cover-url";
+import { backoffDelayMs } from "@/lib/client-resilience";
+import { takeResumeAfterSwitch, withStationParam } from "@/lib/station-client";
+
+const prefetchedCovers = new Set<string>();
+
+/** Velký obal (stejná varianta jako hlavní karta přehrávače) načíst dopředu do cache prohlížeče. */
+function prefetchCover(src: string): void {
+  if (typeof Image === "undefined" || prefetchedCovers.has(src)) return;
+  if (prefetchedCovers.size > 50) prefetchedCovers.clear();
+  prefetchedCovers.add(src);
+  const img = new Image();
+  img.decoding = "async";
+  const srcSet = coverSrcSetWidths(src, COVER_LG_WIDTHS);
+  if (srcSet) {
+    // Prohlížeč vybere stejnou šířku jako <Cover size="lg"> (podle sizes a hustoty displeje).
+    img.sizes = COVER_LG_SIZES;
+    img.srcset = srcSet;
+  }
+  img.src = coverUrl(src, 320);
+}
 
 function recentKey(tracks: RadioNowPlaying[]): string {
   return tracks.map((t) => t.uuid).join("|");
+}
+
+/** Stejný obsah → stará reference (React pak re-render přeskočí). */
+function keepIfSame<T>(prev: T, next: T): T {
+  if (prev === next) return prev;
+  try {
+    return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+  } catch {
+    return next;
+  }
 }
 
 const VOLUME_KEY = "ai-radio-volume";
 const DEFAULT_VOLUME = 0.85;
 
 /** mp3 = plná kvalita, aac = střední, lo = úsporná (slabý signál). */
-type StreamFormat = "mp3" | "aac" | "lo";
-type Formats = { mp3: number; aac: number | null; lo: number | null };
+type StreamFormat = "mp3" | "aac" | "lo" | "hi";
+type Formats = { mp3: number; aac: number | null; lo: number | null; hi: number | null };
 export type StreamQuality = "auto" | "high" | "low";
 
 const QUALITY_KEY = "ai-radio-quality";
@@ -53,9 +85,9 @@ async function resolveStreamUrl(): Promise<string> {
   if (cached && cached.expiresAt > now + 120) return cached.url;
 
   const query = format === "mp3" ? "" : `?format=${format}`;
-  const fallback = `${STREAM_URL}${query}`;
+  const fallback = withStationParam(`${STREAM_URL}${query}`);
   try {
-    const res = await fetch(`/api/radio/stream-url${query}`, { cache: "no-store" });
+    const res = await fetch(withStationParam(`/api/radio/stream-url${query}`), { cache: "no-store" });
     if (!res.ok) return fallback;
     const data = (await res.json()) as {
       url?: string;
@@ -87,6 +119,7 @@ function ladder(f: Formats): StreamFormat[] {
   const out: StreamFormat[] = [];
   if (f.lo) out.push("lo");
   if (f.aac) out.push("aac");
+  if (f.hi) out.push("hi");
   out.push("mp3");
   return out;
 }
@@ -101,7 +134,8 @@ function initialFormat(levels: StreamFormat[]): StreamFormat {
   if (conn?.effectiveType === "3g") return mid;
   // Telefon: střední AAC (zní skoro stejně a šetří data).
   if (window.matchMedia?.("(pointer: coarse)").matches) return mid;
-  return "mp3";
+  // Počítač: AAC 160 zní jako MP3 256 za víc než polovinu dat; MP3 zůstává jako nouzová možnost.
+  return levels.includes("hi") ? "hi" : "mp3";
 }
 
 /** Za jak dlouho bez problémů zkusit vyšší kvalitu (prodlužuje se, když to nevyjde). */
@@ -125,7 +159,12 @@ function toGain(volume: number): number {
 
 function readStoredVolume(): number {
   if (typeof window === "undefined") return DEFAULT_VOLUME;
-  const raw = localStorage.getItem(VOLUME_KEY);
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem(VOLUME_KEY);
+  } catch {
+    // storage zablokovaný (soukromé okno, cookies vypnuté)
+  }
   if (raw == null) return DEFAULT_VOLUME;
   const n = Number(raw);
   return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : DEFAULT_VOLUME;
@@ -154,6 +193,8 @@ type RadioContextValue = {
   statusReady: boolean;
   volume: number;
   setVolume: (value: number) => void;
+  /** Dočasná hlasitost (fade) — jen na audio, bez zápisu do localStorage a bez změny posuvníku. */
+  setVolumeTransient: (value: number) => void;
   quality: StreamQuality;
   setQuality: (value: StreamQuality) => void;
   /** Co se právě přehrává — např. "AAC 96 kbps". */
@@ -203,7 +244,7 @@ type StatusPayload = {
   midsongConfigured?: boolean;
   midsongMinTracks?: number;
   midsongMaxTracks?: number;
-  formats?: { mp3: number; aac: number | null; lo?: number | null };
+  formats?: { mp3: number; aac: number | null; lo?: number | null; hi?: number | null };
   micLive?: boolean;
   moderationPending?: number;
   breakState?: BreakState;
@@ -224,6 +265,11 @@ export function RadioProvider({ children }: { children: ReactNode }) {
   const applyGain = useCallback((gain: number) => {
     if (audioRef.current) audioRef.current.volume = gain;
   }, []);
+  /** Uživatel chce poslouchat (nastavuje jen play/pause z UI, ne systémové pauzy). */
+  const wantPlayRef = useRef(false);
+  /** Automatický start po přepnutí stanice (posluchač předtím poslouchal) — viz takeResumeAfterSwitch. */
+  const autoResumeRef = useRef(false);
+  const [resumeOffer, setResumeOffer] = useState(false);
   const recentKeyRef = useRef("");
   const trackUuidRef = useRef<string | null>(null);
   const sessionIdRef = useRef<string | null>(null);
@@ -262,20 +308,28 @@ export function RadioProvider({ children }: { children: ReactNode }) {
   const [quiz, setQuiz] = useState<PublicQuiz | null>(null);
   const [tickerMessages, setTickerMessages] = useState<string[]>([]);
   const [quality, setQualityState] = useState<StreamQuality>("auto");
-  const [formats, setFormats] = useState<Formats>({ mp3: 0, aac: null, lo: null });
+  const [formats, setFormats] = useState<Formats>({ mp3: 0, aac: null, lo: null, hi: null });
   const [format, setFormatState] = useState<StreamFormat>("mp3");
 
   const setVolume = useCallback((value: number) => {
     const next = Math.min(1, Math.max(0, value));
     setVolumeState(next);
     if (typeof window !== "undefined") {
-      localStorage.setItem(VOLUME_KEY, String(next));
-      // Poslední nenulová hlasitost — na ni se vrátí odtlumení.
-      if (next > 0) localStorage.setItem(`${VOLUME_KEY}-last`, String(next));
+      try {
+        localStorage.setItem(VOLUME_KEY, String(next));
+        // Poslední nenulová hlasitost — na ni se vrátí odtlumení.
+        if (next > 0) localStorage.setItem(`${VOLUME_KEY}-last`, String(next));
+      } catch {
+        // storage nedostupný — hlasitost platí aspoň do zavření stránky
+      }
     }
     if (audioRef.current) {
       applyGain(toGain(next));
     }
+  }, [applyGain]);
+
+  const setVolumeTransient = useCallback((value: number) => {
+    applyGain(toGain(Math.min(1, Math.max(0, value))));
   }, [applyGain]);
 
   // Hlasitost z posuvníku platí vždy — i po načtení uložené hodnoty a před startem.
@@ -292,7 +346,7 @@ export function RadioProvider({ children }: { children: ReactNode }) {
         const el = audioRef.current;
         if (el && !el.paused) {
           void resolveStreamUrl().then((url) => {
-            el.src = url;
+            el.src = withStreamCacheBust(url);
             el.load();
             void el.play().catch(() => {});
           });
@@ -326,7 +380,13 @@ export function RadioProvider({ children }: { children: ReactNode }) {
     if (data.listeners !== undefined) setListeners(data.listeners);
     if (data.broadcasting !== undefined) setBroadcasting(data.broadcasting);
     if (data.queueRemaining !== undefined) setQueueRemaining(data.queueRemaining);
-    if (data.upcoming !== undefined) setUpcoming(data.upcoming);
+    // Pole/objekty z každé SSE zprávy jsou nové reference — při stejném obsahu
+    // ponechat starou, ať se context (a celé UI) zbytečně nepřekresluje.
+    if (data.upcoming !== undefined) setUpcoming((prev) => keepIfSame(prev, data.upcoming!));
+    // Obálky nejbližších skladeb se načtou dopředu, ať se po přepnutí objeví hned.
+    for (const t of (data.upcoming ?? []).slice(0, 2)) {
+      if (t.thumbnail) prefetchCover(t.thumbnail);
+    }
     if (data.segment !== undefined) setSegment(data.segment);
     if (data.crossfadeSec !== undefined) setCrossfadeSec(data.crossfadeSec);
     if (data.songsUntilMidsong !== undefined) {
@@ -352,12 +412,14 @@ export function RadioProvider({ children }: { children: ReactNode }) {
     if (data.moderator !== undefined) setModerator(data.moderator);
     if (data.moderatorOnAir !== undefined) setModeratorOnAir(data.moderatorOnAir);
     if (data.aiHost !== undefined) setAiHost(data.aiHost);
-    if (data.tickerMessages !== undefined) setTickerMessages(data.tickerMessages);
-    if (data.quiz !== undefined) setQuiz(data.quiz);
+    if (data.tickerMessages !== undefined) {
+      setTickerMessages((prev) => keepIfSame(prev, data.tickerMessages!));
+    }
+    if (data.quiz !== undefined) setQuiz((prev) => keepIfSame(prev, data.quiz ?? null));
     if (data.formats) {
-      const f = { mp3: data.formats.mp3, aac: data.formats.aac, lo: data.formats.lo ?? null };
+      const f = { mp3: data.formats.mp3, aac: data.formats.aac, lo: data.formats.lo ?? null, hi: data.formats.hi ?? null };
       setFormats((prev) =>
-        prev.mp3 === f.mp3 && prev.aac === f.aac && prev.lo === f.lo ? prev : f,
+        prev.mp3 === f.mp3 && prev.aac === f.aac && prev.lo === f.lo && prev.hi === f.hi ? prev : f,
       );
     }
   }, []);
@@ -374,7 +436,7 @@ export function RadioProvider({ children }: { children: ReactNode }) {
       setStreamUrl(url);
     });
 
-    void fetch("/api/radio/status", { cache: "no-store" })
+    void fetch(withStationParam("/api/radio/status"), { cache: "no-store" })
       .then((r) => r.json())
       .then((data) => {
         applyStatus(data as StatusPayload);
@@ -384,8 +446,11 @@ export function RadioProvider({ children }: { children: ReactNode }) {
     return () => clearTimeout(restore);
   }, [applyStatus]);
 
+  // Program se přepočítá jen při změně vstupů. Dřív se přepočítával každou sekundu
+  // (kvůli startsInSec) → nový context každou sekundu → re-render celého přehrávače
+  // i studia. Odpočty si komponenty počítají samy ze startsAtMs.
   useEffect(() => {
-    const recompute = () => {
+    const t = setTimeout(() => {
       const live = buildProgramSchedule({
         nowPlaying,
         trackStartedAt,
@@ -399,14 +464,8 @@ export function RadioProvider({ children }: { children: ReactNode }) {
       });
       setSchedule(sliceScheduleForDisplay(live, 5));
       setNextUp(pickNextScheduleTrack(live));
-    };
-
-    const first = setTimeout(recompute, 0);
-    const timer = setInterval(recompute, 1_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
+    }, 0);
+    return () => clearTimeout(t);
   }, [
     nowPlaying,
     trackStartedAt,
@@ -422,12 +481,22 @@ export function RadioProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let es: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+    let disposed = false;
+
+    const clearTimer = () => {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    };
 
     const connect = () => {
+      clearTimer();
+      if (disposed) return;
       es?.close();
-      es = new EventSource("/api/radio/events");
+      es = new EventSource(withStationParam("/api/radio/events"));
 
       es.onopen = () => {
+        attempt = 0;
         setStationOnline(true);
         setError(null);
       };
@@ -444,14 +513,27 @@ export function RadioProvider({ children }: { children: ReactNode }) {
         setStationOnline(false);
         es?.close();
         es = null;
-        reconnectTimer = setTimeout(connect, 4000);
+        // Skrytá záložka nereconnectuje — obnoví se při návratu (visibilitychange).
+        if (document.visibilityState === "hidden") return;
+        reconnectTimer = setTimeout(connect, backoffDelayMs(attempt++));
       };
     };
 
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible" || disposed) return;
+      if (!es && !reconnectTimer) {
+        attempt = 0;
+        connect();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
     connect();
     return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
       es?.close();
-      if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearTimer();
     };
   }, [applyStatus]);
 
@@ -510,6 +592,7 @@ export function RadioProvider({ children }: { children: ReactNode }) {
     const onPlaying = () => {
       setConnection("live");
       setError(null);
+      setResumeOffer(false);
       retryAttempt = 0;
       if (connectionTimer) {
         clearTimeout(connectionTimer);
@@ -546,7 +629,7 @@ export function RadioProvider({ children }: { children: ReactNode }) {
     setConnection("connecting");
     const url = await resolveStreamUrl();
     setStreamUrl(url);
-    el.src = url;
+    el.src = withStreamCacheBust(url);
     el.load();
     return true;
   }, []);
@@ -554,17 +637,41 @@ export function RadioProvider({ children }: { children: ReactNode }) {
   const play = useCallback(() => {
     const el = audioRef.current;
     if (!el) return;
+    wantPlayRef.current = true;
     // Start s ztlumeným posuvníkem by vypadal jako nefunkční rádio.
     if (volume < 0.05) setVolume(DEFAULT_VOLUME);
     applyGain(toGain(volume < 0.05 ? DEFAULT_VOLUME : volume));
     void connectStream().then((ok) => {
       if (!ok) return;
       void el.play().catch(() => {
+        if (autoResumeRef.current) {
+          // Po přepnutí stanice prohlížeč (Safari / iOS) nedovolil start bez kliknutí → tlačítko.
+          autoResumeRef.current = false;
+          wantPlayRef.current = false;
+          setResumeOffer(true);
+          setConnection("idle");
+          return;
+        }
         setError("Přehrávání zablokováno prohlížečem. Klikni znovu.");
         setConnection("idle");
       });
     });
   }, [connectStream, volume, setVolume, applyGain]);
+
+  // Přepnutí stanice během poslechu (StationSwitcher) → nová stanice rovnou pokračuje v přehrávání.
+  const playRef = useRef(play);
+  useEffect(() => {
+    playRef.current = play;
+  });
+  useEffect(() => {
+    if (!takeResumeAfterSwitch(document.documentElement.dataset.station ?? null)) return;
+    // Až po obnovení hlasitosti z localStorage (setTimeout 0 výše).
+    const t = setTimeout(() => {
+      autoResumeRef.current = true;
+      playRef.current();
+    }, 30);
+    return () => clearTimeout(t);
+  }, []);
 
   /**
    * Přepne kvalitu (nebo jen znovu připojí). `burstSec` = kolik sekund si přehrávač
@@ -622,9 +729,10 @@ export function RadioProvider({ children }: { children: ReactNode }) {
       const b = el.buffered;
       return b.length ? b.end(b.length - 1) - el.currentTime : 0;
     };
-    const step = (dir: -1 | 1) => {
+    const step = (dir: -1 | 1, by = 1) => {
       const i = levels.indexOf(activeFormat);
-      const next = levels[i + dir];
+      const next = levels[Math.max(0, Math.min(levels.length - 1, i + dir * by))];
+      if (next === activeFormat) return false;
       if (!auto || i < 0 || !next) return false;
       if (dir < 0 && Date.now() - lastUpgrade < 90_000) {
         // Vyšší kvalita nevydržela → příště čekat déle (max. 30 min).
@@ -668,7 +776,9 @@ export function RadioProvider({ children }: { children: ReactNode }) {
       if (!bufferedWorks || now - lastSwitch < 12_000) return;
       if (a < 2.5) {
         lowSince ||= now;
-        if (now - lowSince > 4_000) step(-1);
+        // Skoro prázdná zásoba = špatný signál → rovnou o dva stupně níž.
+        if (a < 1 && now - lowSince > 2_500) step(-1, 2);
+        else if (now - lowSince > 4_000) step(-1);
       } else {
         lowSince = 0;
       }
@@ -699,6 +809,8 @@ export function RadioProvider({ children }: { children: ReactNode }) {
   const streamLabel =
     format === "lo" && formats.lo
       ? `AAC ${formats.lo} kbps`
+      : format === "hi" && formats.hi
+        ? `AAC ${formats.hi} kbps`
       : format === "aac" && formats.aac
         ? `AAC ${formats.aac} kbps`
         : formats.mp3
@@ -706,6 +818,7 @@ export function RadioProvider({ children }: { children: ReactNode }) {
           : "";
 
   const pause = useCallback(() => {
+    wantPlayRef.current = false;
     audioRef.current?.pause();
   }, []);
 
@@ -713,6 +826,7 @@ export function RadioProvider({ children }: { children: ReactNode }) {
     const el = audioRef.current;
     if (!el) return;
     if (!el.paused) {
+      wantPlayRef.current = false;
       el.pause();
       return;
     }
@@ -722,6 +836,7 @@ export function RadioProvider({ children }: { children: ReactNode }) {
   const reconnect = useCallback(() => {
     const el = audioRef.current;
     if (!el) return;
+    wantPlayRef.current = true;
     setError(null);
     setConnection("reconnecting");
     el.pause();
@@ -737,53 +852,218 @@ export function RadioProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const aacAvailable = formats.aac !== null;
+  // Obnova po návratu do stránky / sítě (iOS a Android audio na pozadí rády pozastaví).
+  const reconnectRef = useRef(reconnect);
+  useEffect(() => {
+    reconnectRef.current = reconnect;
+  });
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    let lastRecover = 0;
+    let lastProgress = Date.now();
+    const onTime = () => {
+      lastProgress = Date.now();
+    };
+    el.addEventListener("timeupdate", onTime);
+    // Obnova běží i se zhasnutou obrazovkou / na pozadí: zamčený telefon stream často ukončí
+    // (ended / systémová pauza) a posluchač chce, aby se po chvíli sám připojil.
+    const recover = (opts?: { skipPaused?: boolean }) => {
+      if (!wantPlayRef.current) return;
+      // Pozastavený stream (hovor, budík, systém) pojistka neoživuje — jen události níž.
+      if (opts?.skipPaused && el.paused) return;
+      const now = Date.now();
+      if (now - lastRecover < 5_000) return; // debounce proti dvojitému reconnectu
+      const stale = !el.paused && now - lastProgress > 10_000;
+      if (el.paused || el.readyState < 2 || stale) {
+        lastRecover = now;
+        lastProgress = now;
+        reconnectRef.current();
+      }
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") recover();
+    };
+    // Stream skončil (ended) → obnovit rychle. Systémová pauza (hovor, budík) → jeden pokus po 15 s,
+    // ať rádio nepřekřikuje hovor. Vlastní reconnect přes pause() se tím nezdvojí (po čekání už hraje).
+    let gapTimer: ReturnType<typeof setTimeout> | null = null;
+    const onGap = () => {
+      if (!wantPlayRef.current) return;
+      if (gapTimer) clearTimeout(gapTimer);
+      gapTimer = setTimeout(
+        () => {
+          gapTimer = null;
+          recover();
+        },
+        el.ended ? 1_500 : 15_000,
+      );
+    };
+    // Pojistka: zamrzlý (ne pozastavený) stream na pozadí se obnoví do pár sekund.
+    const watchdog = setInterval(() => recover({ skipPaused: true }), 5_000);
+    el.addEventListener("pause", onGap);
+    el.addEventListener("ended", onGap);
+    document.addEventListener("visibilitychange", onVisible);
+    const onBack = () => recover();
+    window.addEventListener("pageshow", onBack);
+    window.addEventListener("online", onBack);
+    return () => {
+      if (gapTimer) clearTimeout(gapTimer);
+      clearInterval(watchdog);
+      el.removeEventListener("pause", onGap);
+      el.removeEventListener("ended", onGap);
+      el.removeEventListener("timeupdate", onTime);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("pageshow", onBack);
+      window.removeEventListener("online", onBack);
+    };
+  }, []);
+
+  // Wake lock jen když hraje a stránka je vidět (best effort).
+  useEffect(() => {
+    if (!playing || !("wakeLock" in navigator)) return;
+    let lock: WakeLockSentinel | null = null;
+    let cancelled = false;
+    const acquire = async () => {
+      try {
+        if (document.visibilityState !== "visible" || lock) return;
+        const l = await navigator.wakeLock.request("screen");
+        if (cancelled) {
+          void l.release().catch(() => {});
+          return;
+        }
+        lock = l;
+        l.addEventListener("release", () => {
+          if (lock === l) lock = null;
+        });
+      } catch {
+        // nepodporováno / zamítnuto
+      }
+    };
+    const onVis = () => void acquire();
+    void acquire();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVis);
+      void lock?.release().catch(() => {});
+      lock = null;
+    };
+  }, [playing]);
+  // Bez memo by každý render provideru (např. tick hlasitosti) vytvořil nový objekt
+  // a překreslil všechny useRadio() komponenty.
+  const value = useMemo<RadioContextValue>(
+    () => ({
+      playing,
+      nowPlaying,
+      trackStartedAt,
+      recentlyPlayed,
+      listeners,
+      broadcasting,
+      stationOnline,
+      queueRemaining,
+      upcoming,
+      schedule,
+      nextUp,
+      segment,
+      crossfadeSec,
+      streamUrl,
+      shareUrl,
+      connection,
+      error,
+      statusReady,
+      volume,
+      setVolume,
+      setVolumeTransient,
+      quality,
+      setQuality,
+      streamLabel,
+      aacAvailable,
+      micLive,
+      moderationPending,
+      breakState,
+      bed,
+      bedLevelDb,
+      moderator,
+      moderatorOnAir,
+      aiHost,
+      tickerMessages,
+      quiz,
+      play,
+      pause,
+      toggle,
+      reconnect,
+    }),
+    [
+      playing,
+      nowPlaying,
+      trackStartedAt,
+      recentlyPlayed,
+      listeners,
+      broadcasting,
+      stationOnline,
+      queueRemaining,
+      upcoming,
+      schedule,
+      nextUp,
+      segment,
+      crossfadeSec,
+      streamUrl,
+      shareUrl,
+      connection,
+      error,
+      statusReady,
+      volume,
+      setVolume,
+      setVolumeTransient,
+      quality,
+      setQuality,
+      streamLabel,
+      aacAvailable,
+      micLive,
+      moderationPending,
+      breakState,
+      bed,
+      bedLevelDb,
+      moderator,
+      moderatorOnAir,
+      aiHost,
+      tickerMessages,
+      quiz,
+      play,
+      pause,
+      toggle,
+      reconnect,
+    ],
+  );
+
   return (
-    <RadioContext.Provider
-      value={{
-        playing,
-        nowPlaying,
-        trackStartedAt,
-        recentlyPlayed,
-        listeners,
-        broadcasting,
-        stationOnline,
-        queueRemaining,
-        upcoming,
-        schedule,
-        nextUp,
-        segment,
-        crossfadeSec,
-        streamUrl,
-        shareUrl,
-        connection,
-        error,
-        statusReady,
-        volume,
-        setVolume,
-        quality,
-        setQuality,
-        streamLabel,
-        aacAvailable: formats.aac !== null,
-        micLive,
-        moderationPending,
-        breakState,
-        bed,
-        bedLevelDb,
-        moderator,
-        moderatorOnAir,
-        aiHost,
-        tickerMessages,
-        quiz,
-        play,
-        pause,
-        toggle,
-        reconnect,
-      }}
-    >
+    <RadioContext.Provider value={value}>
       {children}
       <audio ref={audioRef} preload="none" />
+      {resumeOffer ? (
+        <button
+          type="button"
+          onClick={() => {
+            setResumeOffer(false);
+            play();
+          }}
+          className="fixed bottom-6 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white shadow-2xl outline-none focus-visible:ring-2 focus-visible:ring-white"
+          style={{ marginBottom: "env(safe-area-inset-bottom)" }}
+        >
+          <svg aria-hidden viewBox="0 0 12 12" className="h-3.5 w-3.5" fill="currentColor">
+            <path d="M3 1.8v8.4L10.2 6z" />
+          </svg>
+          Poslouchat živě
+        </button>
+      ) : null}
     </RadioContext.Provider>
   );
+}
+
+/** Jako useRadio, ale mimo RadioProvider vrátí null (náhled /dev/quiz-preview). */
+export function useRadioOptional(): RadioContextValue | null {
+  return useContext(RadioContext);
 }
 
 export function useRadio(): RadioContextValue {

@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { stationStorageKey } from "@/lib/station-client";
 import type { RadioNowPlaying } from "@/lib/types";
+import { coverUrl } from "@/lib/cover-url";
 
 /**
  * Oblíbené písničky posluchače (jen v jeho prohlížeči). Když oblíbená začne hrát,
@@ -14,7 +16,7 @@ type Fav = { uuid: string; title: string; artist: string };
 
 function readFavs(): Fav[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(KEY) ?? "[]") as Fav[];
+    const raw = JSON.parse(localStorage.getItem(stationStorageKey(KEY)) ?? "[]") as Fav[];
     return Array.isArray(raw) ? raw.slice(0, 200) : [];
   } catch {
     return [];
@@ -23,7 +25,7 @@ function readFavs(): Fav[] {
 
 function writeFavs(list: Fav[]): void {
   try {
-    localStorage.setItem(KEY, JSON.stringify(list.slice(0, 200)));
+    localStorage.setItem(stationStorageKey(KEY), JSON.stringify(list.slice(0, 200)));
   } catch {
     // storage nedostupný
   }
@@ -102,7 +104,7 @@ export function FavoriteAlert({ track, stationName }: { track: RadioNowPlaying |
       try {
         new Notification(`♥ Hraje tvoje oblíbená — ${stationName}`, {
           body: `${track.title} — ${track.artist}`,
-          icon: track.thumbnail ?? undefined,
+          icon: coverUrl(track.thumbnail, 160) ?? undefined,
           tag: "ai-radio-favorite",
         });
       } catch {

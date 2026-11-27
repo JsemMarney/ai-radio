@@ -1,6 +1,7 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { getDownloadsDir } from "@/lib/library";
+import { getDataDir, getDownloadsDir } from "@/lib/library";
+import { withFileLock } from "@/lib/file-lock";
 
 /**
  * Žánr a energie skladeb (downloads/genres.json) — doplňuje je AI podle interpreta a názvu.
@@ -39,19 +40,56 @@ export const GENRES = [
 
 export type GenreInfo = { genre: string; energy: number };
 
+/**
+ * genres.json patří ke knihovně (sdílená knihovna = jeden soubor pro všechny stanice; pro výchozí
+ * stanici je to pořád `downloads/genres.json`). Starší soubor v dataDir stanice s vlastním stavem
+ * (dřív `stations/<id>/data/genres.json`) se přimíchá při čtení — knihovna má přednost.
+ */
 function filePath(): string {
   return path.join(getDownloadsDir(), "genres.json");
 }
 
+function legacyPath(): string | null {
+  const data = path.join(getDataDir(), "genres.json");
+  return data === filePath() ? null : data;
+}
+
 let cache: Record<string, GenreInfo> | null = null;
+/** Pro který soubor (knihovnu) cache platí a s jakou verzí souboru. */
+let cacheKey: string | null = null;
+let cacheBase: string | null = null;
+let cacheCheckedAt = 0;
+/** Jiný proces (druhá stanice) mohl soubor mezitím doplnit — znovu zkontrolovat nejdřív po tomhle. */
+const RECHECK_MS = 15_000;
+
+async function fileVersion(file: string | null): Promise<string> {
+  if (!file) return "-";
+  const st = await stat(file).catch(() => null);
+  return st ? `${st.mtimeMs}:${st.size}` : "0";
+}
+
+async function readJson(file: string | null): Promise<Record<string, GenreInfo>> {
+  if (!file) return {};
+  try {
+    const data = JSON.parse(await readFile(file, "utf8")) as unknown;
+    return data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, GenreInfo>) : {};
+  } catch {
+    return {};
+  }
+}
 
 export async function loadGenres(): Promise<Record<string, GenreInfo>> {
-  if (cache) return cache;
-  try {
-    cache = JSON.parse(await readFile(filePath(), "utf8")) as Record<string, GenreInfo>;
-  } catch {
-    cache = {};
-  }
+  const file = filePath();
+  const legacy = legacyPath();
+  const now = Date.now();
+  const base = `${file}|${legacy ?? ""}`;
+  if (cache && cacheBase === base && now - cacheCheckedAt < RECHECK_MS) return cache;
+  const key = `${base}|${await fileVersion(file)}|${await fileVersion(legacy)}`;
+  cacheCheckedAt = now;
+  cacheBase = base;
+  if (cache && cacheKey === key) return cache;
+  cache = { ...(await readJson(legacy)), ...(await readJson(file)) };
+  cacheKey = key;
   return cache;
 }
 
@@ -59,13 +97,30 @@ export function genreOf(uuid: string): GenreInfo | null {
   return cache?.[uuid] ?? null;
 }
 
-export async function saveGenres(add: Record<string, GenreInfo>): Promise<void> {
-  const all = { ...(await loadGenres()), ...add };
-  cache = all;
-  await mkdir(path.dirname(filePath()), { recursive: true });
-  const tmp = `${filePath()}.tmp`;
-  await writeFile(tmp, JSON.stringify(all), "utf8");
-  await rename(tmp, filePath());
+// Zápisy za sebou — dva souběžné by psaly do stejného .tmp (rozbitý soubor / ENOENT při rename).
+let saving: Promise<unknown> = Promise.resolve();
+
+export function saveGenres(add: Record<string, GenreInfo>): Promise<void> {
+  const run = saving.then(async () => {
+    const file = filePath();
+    await mkdir(path.dirname(file), { recursive: true });
+    // Zámek mezi procesy + čtení z disku těsně před zápisem: druhá stanice mohla soubor doplnit.
+    await withFileLock(
+      `${file}.lock`,
+      async () => {
+        const all = { ...(await readJson(legacyPath())), ...(await readJson(file)), ...add };
+        const tmp = `${file}.${process.pid}.tmp`;
+        await writeFile(tmp, JSON.stringify(all), "utf8");
+        await rename(tmp, file);
+        cache = all;
+        cacheKey = null;
+        cacheCheckedAt = 0;
+      },
+      { staleMs: 15_000, waitMs: 8_000, onTimeout: "run" },
+    );
+  });
+  saving = run.catch(() => {});
+  return run;
 }
 
 /** Prompt pro dávku skladeb → řádky „číslo|žánr|energie 1–5“. */

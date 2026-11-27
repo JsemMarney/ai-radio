@@ -2,13 +2,15 @@ import { findDuplicateTrack } from "@/lib/library";
 import { checkSuggestLimit, getBestEffortIp, recordSuggest } from "@/lib/login-rate-limit";
 import { censor, cleanInput, containsLink } from "@/lib/profanity";
 import { fetchSpotifyTrackMeta } from "@/lib/spotify";
+import { readBodyCapped } from "@/lib/fivem-report";
 import { addSuggestion } from "@/lib/suggestions";
+import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /** Posluchač navrhne písničku do knihovny — moderátor ji pak stáhne. */
-export async function POST(request: Request) {
+async function handlePOST(request: Request) {
   const ip = getBestEffortIp(request);
   const limit = checkSuggestLimit(ip);
   if (!limit.allowed) {
@@ -20,8 +22,11 @@ export async function POST(request: Request) {
   }
 
   let body: { spotifyId?: unknown; from?: unknown };
+  const raw = await readBodyCapped(request, 16 * 1024).catch(() => null);
+  if (raw === null) return Response.json({ ok: false, error: "Moc velký požadavek." }, { status: 413 });
   try {
-    body = (await request.json()) as typeof body;
+    const parsed: unknown = JSON.parse(raw);
+    body = parsed && typeof parsed === "object" ? (parsed as typeof body) : {};
   } catch {
     return Response.json({ ok: false, error: "Neplatný JSON." }, { status: 400 });
   }
@@ -51,3 +56,6 @@ export async function POST(request: Request) {
   recordSuggest(ip);
   return Response.json({ ok: true, votes: saved.votes });
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const POST = withStation(handlePOST);

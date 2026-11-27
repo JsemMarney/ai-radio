@@ -1,12 +1,17 @@
 import type { Metadata } from "next";
-import { getStationConfig } from "@/lib/station-config";
+import { getRequestStationConfig } from "@/lib/station-request";
+import { stationShareMetadata } from "@/lib/station-metadata";
 
-const station = getStationConfig();
-
-export const metadata: Metadata = {
-  title: `${station.name} — Live Player`,
-  description: `Poslouchej živý stream ${station.name}.`,
-};
+// Stanici určuje ?station= (proxy ji dává do hlavičky x-station) — crawler nemá cookie.
+export async function generateMetadata(): Promise<Metadata> {
+  const station = await getRequestStationConfig();
+  const description = `Poslouchej živý stream ${station.name}.`;
+  return {
+    title: `${station.name} — Live Player`,
+    description,
+    ...stationShareMetadata(station, { pathname: "/player", description: station.description }),
+  };
+}
 
 export default function PlayerLayout({ children }: LayoutProps<"/player">) {
   return children;

@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -25,28 +26,25 @@ import {
 import { TrackTimeline } from "@/components/ProgramSchedule";
 import { BreakPanel } from "@/components/studio/BreakPanel";
 import { MicPanel } from "@/components/studio/MicPanel";
-import { RequestModeration } from "@/components/studio/RequestModeration";
-import { AiDjPanel } from "@/components/studio/AiDjPanel";
-import { ActivityModeration } from "@/components/studio/ActivityModeration";
-import { AiHostsPanel } from "@/components/studio/AiHostsPanel";
-import { ListenerChart } from "@/components/studio/ListenerChart";
-import { MessagesPanel } from "@/components/studio/MessagesPanel";
-import { SchedulePanel } from "@/components/studio/SchedulePanel";
-import { SuggestionsPanel } from "@/components/studio/SuggestionsPanel";
 import { TickerPanel } from "@/components/studio/TickerPanel";
 import { useStudioMonitor } from "@/components/studio/useStudioMonitor";
 import { VoiceNoteControls } from "@/components/studio/VoiceNoteControls";
 import { useRadio } from "@/components/RadioProvider";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
 import type {
   DuplicateTrack,
   ImportJob,
   LibraryStats,
   LibraryStatsRow,
   LibraryTrack,
+  QueuePickInfo,
+  PublicStation,
   RemasterJob,
   StationConfig,
   StudioHealth,
   StudioQueueItem,
+  StudioNowTempo,
+  TrackHealthSummary,
 } from "@/lib/types";
 import {
   STUDIO_TABS,
@@ -54,21 +52,64 @@ import {
   studioTabFromPath,
   type StudioTab,
 } from "@/lib/page-tabs";
+import { StationSwitcher } from "@/components/StationSwitcher";
+import { pinStationForPage } from "@/lib/station-client";
+
+/** Velké studiové panely se načítají až při použití (samostatné chunky, jen na klientu). */
+function PanelLoading() {
+  return <p className="text-sm text-[var(--ink-muted)]">Načítám…</p>;
+}
+const SchedulePanel = dynamic(
+  () => import("@/components/studio/SchedulePanel").then((m) => m.SchedulePanel),
+  { ssr: false, loading: PanelLoading },
+);
+const AiDjPanel = dynamic(
+  () => import("@/components/studio/AiDjPanel").then((m) => m.AiDjPanel),
+  { ssr: false, loading: PanelLoading },
+);
+const RequestModeration = dynamic(
+  () => import("@/components/studio/RequestModeration").then((m) => m.RequestModeration),
+  { ssr: false, loading: PanelLoading },
+);
+const MessagesPanel = dynamic(
+  () => import("@/components/studio/MessagesPanel").then((m) => m.MessagesPanel),
+  { ssr: false, loading: PanelLoading },
+);
+const ActivityModeration = dynamic(
+  () => import("@/components/studio/ActivityModeration").then((m) => m.ActivityModeration),
+  { ssr: false, loading: PanelLoading },
+);
+const SuggestionsPanel = dynamic(
+  () => import("@/components/studio/SuggestionsPanel").then((m) => m.SuggestionsPanel),
+  { ssr: false, loading: PanelLoading },
+);
+const AiHostsPanel = dynamic(
+  () => import("@/components/studio/AiHostsPanel").then((m) => m.AiHostsPanel),
+  { ssr: false, loading: PanelLoading },
+);
+const ListenerChart = dynamic(
+  () => import("@/components/studio/ListenerChart").then((m) => m.ListenerChart),
+  { ssr: false, loading: PanelLoading },
+);
+const StationsOverview = dynamic(
+  () => import("@/components/studio/StationsOverview").then((m) => m.StationsOverview),
+  { ssr: false, loading: PanelLoading },
+);
 
 type Tab = StudioTab;
 
 async function postJson(
   url: string,
   body?: unknown,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; needsConfirm?: boolean }> {
   try {
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    return { ok: res.ok, error: data.error };
+    const data = (await res.json().catch(() => ({}))) as { error?: string; needsConfirm?: boolean };
+    return { ok: res.ok, error: data.error, needsConfirm: data.needsConfirm === true };
   } catch {
     return { ok: false, error: "Broadcaster neodpovídá." };
   }
@@ -83,6 +124,15 @@ function relativeDay(iso: string | null): string {
   if (diff < 86_400_000) return `dnes ${formatTime(iso)}`;
   const days = Math.round(diff / 86_400_000);
   return days === 1 ? "včera" : `před ${days} dny`;
+}
+
+/** Tooltip „⚠ problém“: co kontrola souboru našla. */
+function healthTooltip(h: TrackHealthSummary): string {
+  const lines = h.issues.map(
+    (i) => `${i.severity === "severe" ? "Vážné (rotace ji nepouští)" : "Upozornění"}: ${i.detail}`,
+  );
+  const allowed = h.override === "allow" ? "\nRučně povoleno do rotace" : "";
+  return `${lines.join("\n")}${allowed}\nZkontrolováno ${relativeDay(h.checkedAt)}`;
 }
 
 function SectionTitle({
@@ -203,11 +253,17 @@ function TimeLeft({
 
 export function StudioClient({
   station,
+  stations = [],
   initialTab = "live",
 }: {
   station: StationConfig;
+  /** Stanice pro výběr „Spravuju stanici“ (prázdné = jen jedna). */
+  stations?: PublicStation[];
   initialTab?: Tab;
 }) {
+  // Víc stanic: studio pracuje se stanicí, pro kterou se stránka načetla (hlavička x-station u /api).
+  const multiStation = stations.length > 1;
+  useEffect(() => (multiStation ? pinStationForPage(station.id) : undefined), [multiStation, station.id]);
   const {
     nowPlaying,
     trackStartedAt,
@@ -224,9 +280,12 @@ export function StudioClient({
     monitor.state === "live" ? (monitor.listenerDelaySec ?? 0) : 0;
 
   const [tab, setTabState] = useState<Tab>(initialTab);
+  /** Karta Stanice → Knihovna rovnou s filtrem (např. „none“ = skladby bez stanice). */
+  const [libraryFilterHint, setLibraryFilterHint] = useState<string | null>(null);
   // Každá záložka má vlastní adresu (/studio/library …) — jde sdílet, obnovit i vrátit zpět.
   const setTab = useCallback((next: Tab) => {
     setTabState(next);
+    setLibraryFilterHint(null);
     const path = studioPath(next);
     if (window.location.pathname !== path) window.history.pushState(null, "", path);
     window.scrollTo({ top: 0 });
@@ -241,7 +300,14 @@ export function StudioClient({
     return () => window.removeEventListener("popstate", onPop);
   }, []);
   const [queue, setQueue] = useState<StudioQueueItem[]>([]);
+  const [nowTempo, setNowTempo] = useState<StudioNowTempo | null>(null);
   const [library, setLibrary] = useState<LibraryTrack[]>([]);
+  const [libraryStations, setLibraryStations] = useState<LibraryStationsInfo>({
+    station: station.id,
+    multi: false,
+    list: [],
+    stationReady: null,
+  });
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [health, setHealth] = useState<StudioHealth | null>(null);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(
@@ -264,8 +330,9 @@ export function StudioClient({
     try {
       const res = await fetch("/api/radio/queue/full", { cache: "no-store" });
       if (!res.ok) return;
-      const data = (await res.json()) as { items?: StudioQueueItem[] };
+      const data = (await res.json()) as { items?: StudioQueueItem[]; now?: StudioNowTempo | null };
       setQueue(data.items ?? []);
+      setNowTempo(data.now ?? null);
     } catch {
       // offline
     }
@@ -275,12 +342,24 @@ export function StudioClient({
     try {
       const res = await fetch("/api/library", { cache: "no-store" });
       if (!res.ok) return;
-      const data = (await res.json()) as { tracks?: LibraryTrack[] };
+      const data = (await res.json()) as {
+        tracks?: LibraryTrack[];
+        station?: string;
+        multiStation?: boolean;
+        stations?: { id: string; name: string }[];
+        stationReady?: number;
+      };
       setLibrary(data.tracks ?? []);
+      setLibraryStations({
+        station: data.station ?? station.id,
+        multi: data.multiStation === true,
+        list: data.stations ?? [],
+        stationReady: data.stationReady ?? null,
+      });
     } catch {
       // offline
     }
-  }, []);
+  }, [station.id]);
 
   const loadStats = useCallback(async () => {
     try {
@@ -303,23 +382,11 @@ export function StudioClient({
   }, []);
 
   useEffect(() => {
-    const first = setTimeout(() => {
-      void loadQueue();
-      void loadLibrary();
-      void loadStats();
-      void loadHealth();
-    }, 0);
-    const fast = setInterval(() => void loadQueue(), 5_000);
-    const slow = setInterval(() => {
-      void loadStats();
-      void loadHealth();
-    }, 20_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(fast);
-      clearInterval(slow);
-    };
-  }, [loadQueue, loadLibrary, loadStats, loadHealth]);
+    const first = setTimeout(() => void loadLibrary(), 0);
+    return () => clearTimeout(first);
+  }, [loadLibrary]);
+  useVisiblePoll(loadQueue, 5_000);
+  useVisiblePoll(() => Promise.all([loadStats(), loadHealth()]), 20_000);
 
   // Při změně skladby obnovit frontu a statistiky hned.
   useEffect(() => {
@@ -345,8 +412,20 @@ export function StudioClient({
     if (!r.ok) say(false, r.error ?? "Skip selhal.");
   }
 
+  /**
+   * Sdílená knihovna: skladbu jiné stanice server odmítne (409, needsConfirm) — po potvrzení se pošle
+   * znovu s force: true (jednorázově, přiřazení skladby ke stanicím se nemění).
+   */
+  async function postWithStationConfirm(url: string, body: { uuid: string }) {
+    const r = await postJson(url, body);
+    if (r.ok || !r.needsConfirm) return r;
+    if (!confirm(`${r.error ?? "Skladba na téhle stanici nehraje."}\n\nPustit ji na „${station.name}“ i tak (jen jednou)?`))
+      return { ok: false, error: "Zrušeno." };
+    return postJson(url, { ...body, force: true });
+  }
+
   async function playNext(uuid: string, title: string) {
-    const r = await postJson("/api/radio/queue/next", { uuid });
+    const r = await postWithStationConfirm("/api/radio/queue/next", { uuid });
     say(
       r.ok,
       r.ok ? `„${title}“ hraje jako další.` : (r.error ?? "Nepovedlo se."),
@@ -357,7 +436,7 @@ export function StudioClient({
   async function playNow(uuid: string, title: string) {
     if (!confirm(`Pustit „${title}“ hned teď? Aktuální skladba se stáhne.`))
       return;
-    const r = await postJson("/api/radio/play", { uuid });
+    const r = await postWithStationConfirm("/api/radio/play", { uuid });
     say(r.ok, r.ok ? `Přepínám na „${title}“.` : (r.error ?? "Nepovedlo se."));
     setTimeout(() => void loadQueue(), 1500);
   }
@@ -449,6 +528,21 @@ export function StudioClient({
   async function logout() {
     await fetch("/api/studio/logout", { method: "POST" });
     router.push("/player");
+  }
+
+  async function logoutEverywhere() {
+    if (!confirm("Odhlásit na všech zařízeních? Budeš se muset znovu přihlásit.")) return;
+    try {
+      const res = await fetch("/api/studio/logout?all=1", { method: "POST" });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        say(false, data.error ?? "Odhlášení na všech zařízeních selhalo.");
+        return;
+      }
+      router.push("/player");
+    } catch {
+      say(false, "Odhlášení na všech zařízeních selhalo.");
+    }
   }
 
   // ───────── drag & drop ve frontě ─────────
@@ -559,6 +653,7 @@ export function StudioClient({
             <span className="label no-mark hidden border-l border-[var(--line-strong)] pl-4 sm:inline">
               Studio
             </span>
+            <StationSwitcher stations={stations} variant="studio" />
           </div>
           <div className="flex shrink-0 items-center gap-5">
             <LiveBadge live={onAir} listeners={listeners} />
@@ -569,6 +664,13 @@ export function StudioClient({
               Přehrávač
             </Link>
             <TextButton onClick={() => void logout()}>Odhlásit</TextButton>
+            <TextButton
+              onClick={() => void logoutEverywhere()}
+              title="Odhlásit na všech zařízeních"
+            >
+              <span className="sm:hidden">Všude</span>
+              <span className="hidden sm:inline">Odhlásit všude</span>
+            </TextButton>
           </div>
         </div>
         <nav
@@ -614,6 +716,7 @@ export function StudioClient({
                   <Cover
                     src={nowPlaying?.thumbnail}
                     size="lg"
+                    sizes="(min-width: 640px) 112px, 96px"
                     className="rounded-xl"
                   />
                 </div>
@@ -632,6 +735,12 @@ export function StudioClient({
                   </p>
                   <p className="truncate text-sm text-[var(--ink-muted)]">
                     {nowPlaying?.artist ?? "Spusť broadcaster (start.bat)"}
+                    {nowPlaying && nowTempo ? (
+                      <span className="ml-2 font-[family-name:var(--font-mono)] text-xs text-[var(--ink-faint)]">
+                        {Math.round(nowTempo.bpm)} BPM{nowTempo.sure ? "" : "?"}
+                        {nowTempo.key ? ` · ${nowTempo.key}` : ""}
+                      </span>
+                    ) : null}
                   </p>
                 </div>
                 {nowPlaying && segment !== "talk" ? (
@@ -896,8 +1005,24 @@ export function StudioClient({
             stats={stats}
             moderationPending={moderationPending}
             onAdd={() => setTab("import")}
+            stationsInfo={libraryStations}
+            initialStationFilter={libraryFilterHint}
+            onStationsChanged={() => {
+              void loadLibrary();
+              void loadStats();
+              void loadQueue();
+            }}
           />
         ) : tab === "stats" ? (
+          <>
+          {multiStation ? (
+            <StationsOverview
+              onShowUnassigned={() => {
+                setTab("library");
+                setLibraryFilterHint("none");
+              }}
+            />
+          ) : null}
           <StatsTab
             stats={stats}
             onNext={(r) => void playNext(r.uuid, r.title)}
@@ -907,6 +1032,7 @@ export function StudioClient({
               void loadStats();
             }}
           />
+          </>
         ) : tab === "import" ? (
           <ImportTab
             onDone={() => {
@@ -1024,6 +1150,43 @@ function MobileAction({
 
 // ───────────────────────── fronta ─────────────────────────
 
+/** Proč skladba stojí ve frontě: blok podobných, energie proti cíli dne, rozestup interpreta. */
+function PickReasons({ pick }: { pick: QueuePickInfo }) {
+  const num = (x: number) => x.toFixed(1).replace(".", ",");
+  const parts: string[] = [];
+  if (pick.block) {
+    parts.push(
+      pick.block.pos === 1
+        ? `nový blok · ${pick.block.label}`
+        : `blok ${pick.block.pos}/${pick.block.len} · ${pick.block.label}`,
+    );
+  }
+  if (pick.energy != null) {
+    const off =
+      pick.energyTarget != null && Math.abs(pick.energy - pick.energyTarget) >= 1.2
+        ? pick.energy > pick.energyTarget
+          ? " ↑"
+          : " ↓"
+        : "";
+    parts.push(
+      `energie ${num(pick.energy)}${pick.energyTarget != null ? ` / cíl ${num(pick.energyTarget)}${off}` : ""}`,
+    );
+  }
+  parts.push(
+    pick.artistGap == null
+      ? "interpret dlouho nehrál"
+      : `${pick.artistGap} skl. od interpreta`,
+  );
+  return (
+    <p
+      className="truncate text-[11px] text-[var(--ink-faint)]"
+      title={`Proč tady:\n${pick.reasons.join("\n")}`}
+    >
+      {parts.join(" · ")}
+    </p>
+  );
+}
+
 function QueueRow({
   item,
   badge,
@@ -1108,7 +1271,25 @@ function QueueRow({
           {badge ? (
             <span className="text-[var(--accent)]"> · {badge}</span>
           ) : null}
+          {item.bpm ? (
+            <span
+              className="ml-2 font-[family-name:var(--font-mono)] text-[11px] text-[var(--ink-faint)]"
+              title={
+                item.mixHint === "beat"
+                  ? "Přechod z předchozí půjde doba na dobu"
+                  : item.mixHint === "tempo"
+                    ? "Tempo se mírně upraví, pak přechod na beat"
+                    : "Tempa nesedí — běžný přechod"
+              }
+            >
+              {Math.round(item.bpm)} BPM{item.tempoSure ? "" : "?"}
+              {item.key ? ` · ${item.key}` : ""}
+              {item.mixHint === "beat" ? " · beat ✓" : item.mixHint === "tempo" ? " · beat ~" : ""}
+              {item.keyClash ? " · ⚠ tónina" : ""}
+            </span>
+          ) : null}
         </p>
+        {item.pick ? <PickReasons pick={item.pick} /> : null}
       </div>
       <span className="hidden shrink-0 text-right font-[family-name:var(--font-mono)] text-xs text-[var(--ink-faint)] [@media(hover:hover)]:block [@media(hover:hover)]:group-hover:hidden">
         {item.startsAtMs ? (
@@ -1116,6 +1297,7 @@ function QueueRow({
             {new Date(item.startsAtMs).toLocaleTimeString("cs-CZ", {
               hour: "2-digit",
               minute: "2-digit",
+              timeZone: "Europe/Prague",
             })}
           </span>
         ) : null}
@@ -1231,6 +1413,15 @@ function QueueAdd({
 
 // ───────────────────────── knihovna ─────────────────────────
 
+/** Sdílená knihovna: pro kterou stanici studio běží a jaké stanice existují (z /api/library). */
+type LibraryStationsInfo = {
+  station: string;
+  multi: boolean;
+  list: { id: string; name: string }[];
+  /** Připravené skladby aktuální stanice (null = neznámé). */
+  stationReady: number | null;
+};
+
 function LibraryTab({
   library,
   statsByUuid,
@@ -1242,6 +1433,9 @@ function LibraryTab({
   stats,
   moderationPending,
   onAdd,
+  stationsInfo,
+  initialStationFilter = null,
+  onStationsChanged,
 }: {
   library: LibraryTrack[];
   statsByUuid: Map<string, LibraryStatsRow>;
@@ -1253,19 +1447,43 @@ function LibraryTab({
   stats: LibraryStats | null;
   moderationPending: number;
   onAdd: () => void;
+  stationsInfo: LibraryStationsInfo;
+  /** Filtr stanic při otevření (karta Stanice → „Ukázat v Knihovně“). */
+  initialStationFilter?: string | null;
+  onStationsChanged: () => void;
 }) {
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<"new" | "plays" | "artist" | "title">("new");
   const [page, setPage] = useState(0);
+  // Sdílená knihovna: filtr podle stanice + hromadné přiřazení označených skladeb.
+  const [stationFilter, setStationFilter] = useState<string>(initialStationFilter ?? "all");
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [assigning, setAssigning] = useState(false);
   const PAGE = 30;
+  const multi = stationsInfo.multi && stationsInfo.list.length > 1;
+  const here = stationsInfo.station;
+  const stationName = (id: string) => stationsInfo.list.find((s) => s.id === id)?.name ?? id;
+  const hereCount = useMemo(
+    () => library.filter((t) => t.status === "ready" && (t.onStations ?? [here]).includes(here)).length,
+    [library, here],
+  );
 
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const byStation = !multi || stationFilter === "all"
+      ? library
+      : library.filter((t) => {
+          const on = t.onStations ?? [];
+          if (stationFilter === "none") return on.length === 0;
+          if (stationFilter === "manual") return Array.isArray(t.stations);
+          if (stationFilter.startsWith("not:")) return !on.includes(stationFilter.slice(4));
+          return on.includes(stationFilter);
+        });
     const filtered = q
-      ? library.filter((t) =>
-          `${t.title} ${t.artist} ${t.album ?? ""}`.toLowerCase().includes(q),
+      ? byStation.filter((t) =>
+          `${t.title} ${t.artist} ${t.album ?? ""} ${t.genreTag ?? ""}`.toLowerCase().includes(q),
         )
-      : library;
+      : byStation;
     const sorted = [...filtered];
     if (sort === "plays") {
       sorted.sort(
@@ -1279,10 +1497,55 @@ function LibraryTab({
       sorted.sort((a, b) => a.title.localeCompare(b.title, "cs"));
     }
     return sorted;
-  }, [library, search, sort, statsByUuid]);
+  }, [library, search, sort, statsByUuid, multi, stationFilter]);
   const pages = Math.max(1, Math.ceil(rows.length / PAGE));
   const current = Math.min(page, pages - 1);
   const pageRows = rows.slice(current * PAGE, current * PAGE + PAGE);
+
+  /** Uloží ruční přiřazení stanic (info.json → stations) — viz /api/library/stations. */
+  async function assignStations(
+    uuids: string[],
+    body: { op: "set"; stations: string[] } | { op: "auto" } | { op: "add" | "remove"; station: string },
+  ) {
+    if (!uuids.length) return;
+    setAssigning(true);
+    const r = await postJson("/api/library/stations", { uuids, ...body });
+    setAssigning(false);
+    const what =
+      body.op === "auto"
+        ? "automaticky podle žánru"
+        : body.op === "set"
+          ? body.stations.length
+            ? body.stations.map(stationName).join(" + ")
+            : "nikde"
+          : `${body.op === "add" ? "+" : "−"} ${stationName(body.station)}`;
+    say(
+      r.ok,
+      r.ok
+        ? `${uuids.length === 1 ? "Skladba" : `${uuids.length} skladeb`}: ${what}.`
+        : (r.error ?? "Přiřazení stanic selhalo."),
+    );
+    if (r.ok) onStationsChanged();
+  }
+
+  function toggleStation(t: LibraryTrack, id: string) {
+    const on = new Set(t.onStations ?? []);
+    if (on.has(id)) on.delete(id);
+    else on.add(id);
+    void assignStations([t.uuid], {
+      op: "set",
+      stations: stationsInfo.list.map((s) => s.id).filter((s) => on.has(s)),
+    });
+  }
+
+  function toggleSelected(uuid: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(uuid)) next.delete(uuid);
+      else next.add(uuid);
+      return next;
+    });
+  }
 
   async function remove(track: LibraryTrack) {
     if (
@@ -1303,7 +1566,15 @@ function LibraryTab({
   return (
     <section id="studio-library-top" className="scroll-mt-32">
       <div className="mb-9 grid grid-cols-2 gap-6 sm:grid-cols-4">
-        <Figure value={String(library.length)} label="skladeb" />
+        {multi ? (
+          <Figure
+            value={String(stationsInfo.stationReady ?? hereCount)}
+            label={`na ${stationName(here)} · z ${library.length} ve sdílené knihovně`}
+            accent={(stationsInfo.stationReady ?? hereCount) === 0}
+          />
+        ) : (
+          <Figure value={String(library.length)} label="skladeb" />
+        )}
         <Figure
           value={stats ? stats.libraryHours.toFixed(1).replace(".", ",") : "–"}
           label="hodin hudby"
@@ -1319,7 +1590,50 @@ function LibraryTab({
         />
       </div>
 
+      {multi && library.length > 0 && (stationsInfo.stationReady ?? hereCount) === 0 ? (
+        <p className="mb-6 border-l-2 border-[var(--accent)] pl-3 text-sm text-[var(--ink)]">
+          Žádné skladby pro tuto stanici — označ skladby nebo importuj.
+          <span className="block text-xs text-[var(--ink-muted)]">
+            {stationName(here)} zatím hraje záložní program. Skladbu přidáš zaškrtnutím „{stationName(here)}“ u řádku
+            nebo hromadně (označ skladby vlevo).
+          </span>
+        </p>
+      ) : null}
+
       <div className="mb-4 flex flex-wrap items-end gap-4">
+        {multi ? (
+          <label className="flex items-center gap-2 text-xs text-[var(--ink-muted)]">
+            Stanice
+            <select
+              value={stationFilter}
+              onChange={(e) => {
+                setStationFilter(e.target.value);
+                setPage(0);
+              }}
+              className="border-b border-[var(--line-strong)] bg-transparent py-1 text-[var(--ink)] outline-none"
+            >
+              <option value="all" className="bg-[var(--bg-panel)]">
+                celá knihovna
+              </option>
+              {stationsInfo.list.map((s) => (
+                <option key={s.id} value={s.id} className="bg-[var(--bg-panel)]">
+                  hraje na {s.name}
+                </option>
+              ))}
+              {stationsInfo.list.map((s) => (
+                <option key={`not:${s.id}`} value={`not:${s.id}`} className="bg-[var(--bg-panel)]">
+                  nehraje na {s.name}
+                </option>
+              ))}
+              <option value="manual" className="bg-[var(--bg-panel)]">
+                ručně přiřazené
+              </option>
+              <option value="none" className="bg-[var(--bg-panel)]">
+                nehraje nikde
+              </option>
+            </select>
+          </label>
+        ) : null}
         <input
           type="search"
           value={search}
@@ -1327,7 +1641,7 @@ function LibraryTab({
             setSearch(e.target.value);
             setPage(0);
           }}
-          placeholder={`Hledat v ${library.length} skladbách`}
+          placeholder={`Hledat v ${multi && stationFilter !== "all" ? rows.length : library.length} skladbách`}
           className="min-w-0 flex-1 border-b border-[var(--line-strong)] bg-transparent py-2 text-sm outline-none placeholder:text-[var(--ink-faint)] focus:border-[var(--accent)]"
         />
         <label className="flex items-center gap-2 text-xs text-[var(--ink-muted)]">
@@ -1354,6 +1668,14 @@ function LibraryTab({
             </option>
           </select>
         </label>
+        {multi && rows.length ? (
+          <TextButton
+            title="Označit všechny skladby podle aktuálního filtru a hledání (pro hromadné přiřazení stanic)"
+            onClick={() => setSelected(new Set(rows.map((t) => t.uuid)))}
+          >
+            Označit vše ({rows.length})
+          </TextButton>
+        ) : null}
         <OutlineButton
           onClick={async () => {
             if (
@@ -1385,6 +1707,36 @@ function LibraryTab({
         </OutlineButton>
       </div>
 
+      {multi && selected.size > 0 ? (
+        <div className="sticky top-0 z-10 mb-3 flex flex-wrap items-center gap-x-4 gap-y-2 border-y border-[var(--line)] bg-[var(--bg-panel)] px-3 py-2 text-xs">
+          <span className="text-[var(--ink)]">Označeno {selected.size}</span>
+          {stationsInfo.list.map((s) => (
+            <span key={s.id} className="flex items-center gap-3">
+              <TextButton
+                disabled={assigning}
+                onClick={() => void assignStations([...selected], { op: "add", station: s.id })}
+              >
+                + {s.name}
+              </TextButton>
+              <TextButton
+                disabled={assigning}
+                onClick={() => void assignStations([...selected], { op: "remove", station: s.id })}
+              >
+                − {s.name}
+              </TextButton>
+            </span>
+          ))}
+          <TextButton
+            disabled={assigning}
+            title="Zrušit ruční přiřazení — stanice podle žánru"
+            onClick={() => void assignStations([...selected], { op: "auto" })}
+          >
+            Automaticky
+          </TextButton>
+          <TextButton onClick={() => setSelected(new Set())}>Zrušit výběr</TextButton>
+        </div>
+      ) : null}
+
       {!rows.length ? (
         <p className="py-10 text-center text-sm text-[var(--ink-muted)]">
           {library.length
@@ -1403,6 +1755,15 @@ function LibraryTab({
                   key={t.uuid}
                   className="group flex items-center gap-3 border-t border-[var(--line)] py-2.5 first:border-t-0"
                 >
+                  {multi ? (
+                    <input
+                      type="checkbox"
+                      aria-label={`Označit „${t.title}“`}
+                      checked={selected.has(t.uuid)}
+                      onChange={() => toggleSelected(t.uuid)}
+                      className="shrink-0 accent-[var(--accent)]"
+                    />
+                  ) : null}
                   <Cover
                     src={t.thumbnail}
                     size="sm"
@@ -1431,9 +1792,73 @@ function LibraryTab({
                           · nelze přehrát
                         </span>
                       ) : null}
+                      {s?.health?.worst ? (
+                        <span
+                          className={
+                            s.health.worst === "severe"
+                              ? "cursor-help text-[var(--danger)]"
+                              : "cursor-help text-[var(--ink-faint)]"
+                          }
+                          title={healthTooltip(s.health)}
+                        >
+                          {" "}
+                          · ⚠ problém
+                        </span>
+                      ) : null}
                     </p>
+                    {multi ? (
+                      <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[var(--ink-faint)]">
+                        <span>Stanice:</span>
+                        {stationsInfo.list.map((s) => (
+                          <label key={s.id} className="flex cursor-pointer items-center gap-1 hover:text-[var(--ink)]">
+                            <input
+                              type="checkbox"
+                              disabled={assigning}
+                              checked={(t.onStations ?? []).includes(s.id)}
+                              onChange={() => toggleStation(t, s.id)}
+                              className="accent-[var(--accent)]"
+                            />
+                            <span className={(t.onStations ?? []).includes(s.id) ? "text-[var(--ink-muted)]" : ""}>
+                              {s.name}
+                            </span>
+                          </label>
+                        ))}
+                        {Array.isArray(t.stations) ? (
+                          <button
+                            type="button"
+                            disabled={assigning}
+                            title="Ručně přiřazeno — klikni pro návrat na automatiku podle žánru"
+                            onClick={() => void assignStations([t.uuid], { op: "auto" })}
+                            className="text-[var(--accent-soft)] hover:text-[var(--ink)]"
+                          >
+                            ručně · zpět na auto
+                          </button>
+                        ) : (
+                          <span
+                            title={
+                              t.genreSource === "artist"
+                                ? "Automaticky podle žánru interpreta (ostatní jeho skladby)"
+                                : t.genreSource === "info"
+                                  ? "Automaticky podle žánru v info.json"
+                                  : t.genreSource === "ai"
+                                    ? "Automaticky podle žánru (AI)"
+                                    : "Žánr zatím neznámý — hraje jen stanice, která bere skladby bez žánru"
+                            }
+                          >
+                            auto · {t.genreTag ?? "bez žánru"}
+                            {t.genreSource === "artist" ? " (interpret)" : ""}
+                          </span>
+                        )}
+                      </p>
+                    ) : null}
                   </div>
                   <div className="hidden shrink-0 items-center gap-5 font-[family-name:var(--font-mono)] text-xs tabular-nums text-[var(--ink-faint)] sm:flex group-hover:hidden">
+                    <span
+                      className="w-24 text-right"
+                      title={s?.bpm ? (s.tempoSure ? "Tempo a tónina" : "Tempo a tónina (nejisté)") : "Zatím neanalyzováno"}
+                    >
+                      {s?.bpm ? `${Math.round(s.bpm)}${s.tempoSure ? "" : "?"}${s.key ? ` · ${s.key}` : ""}` : "—"}
+                    </span>
                     <span title="Počet odehrání">{s?.plays ?? 0}×</span>
                     <span className="w-10 text-right">
                       {formatLength(t.playDuration ?? t.duration)}
@@ -1688,13 +2113,20 @@ function StatsTab({
     );
   }
 
-  const rows = stats.rows;
+  // Sdílená knihovna: přehrání a interpreti jen ze skladeb téhle stanice; vadné soubory a zdraví
+  // jsou společné (týkají se všech stanic), ty z celé knihovny.
+  const allRows = stats.rows;
+  const rows = allRows.filter((r) => r.onStation !== false);
   const top = [...rows]
     .filter((r) => r.plays > 0)
     .sort((a, b) => b.plays - a.plays)
     .slice(0, 8);
   const never = rows.filter((r) => r.plays === 0 && !r.broken);
-  const broken = rows.filter((r) => r.broken);
+  const broken = allRows.filter((r) => r.broken);
+  // Kontrola zdraví souborů: nejdřív vážné, pak upozornění.
+  const unhealthy = allRows
+    .filter((r) => r.health?.worst && !r.broken)
+    .sort((a, b) => (a.health!.worst === b.health!.worst ? 0 : a.health!.worst === "severe" ? -1 : 1));
   const maxPlays = top[0]?.plays ?? 1;
   // Interpreti podle součtu přehrání (hlavní interpret, bez hostů).
   const byArtist = new Map<
@@ -1743,7 +2175,7 @@ function StatsTab({
       </div>
 
       <section className={panel}>
-        <SectionTitle>Posluchači podle hodiny</SectionTitle>
+        <SectionTitle>Posluchači</SectionTitle>
         <ListenerChart />
       </section>
 
@@ -1874,9 +2306,11 @@ function StatsTab({
       <section className={panel}>
         <SectionTitle>Problémy</SectionTitle>
         {!broken.length ? (
-          <p className="text-sm text-[var(--ink-muted)]">
-            Žádné — všechny skladby jdou přehrát.
-          </p>
+          unhealthy.length ? null : (
+            <p className="text-sm text-[var(--ink-muted)]">
+              Žádné — všechny skladby jdou přehrát.
+            </p>
+          )
         ) : (
           <ul>
             {broken.map((r) => (
@@ -1908,8 +2342,121 @@ function StatsTab({
             skladbu smazat a stáhnout znovu.
           </p>
         ) : null}
+        {unhealthy.length ? (
+          <>
+            <p className="mt-4 mb-1 text-xs text-[var(--ink-muted)]">
+              Kontrola souborů (ticho, zkrácení, hlasitost…) — vážné problémy
+              rotace nepouští (soubor zůstává, jde povolit), upozornění jen pro
+              informaci:
+            </p>
+            <ul>
+              {unhealthy.map((r) => (
+                <li
+                  key={r.uuid}
+                  className="flex items-center gap-3 border-t border-[var(--line)] py-2 first:border-t-0"
+                  title={healthTooltip(r.health!)}
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm">
+                      {r.title}{" "}
+                      <span className="text-[var(--ink-muted)]">
+                        — {r.artist}
+                      </span>
+                    </p>
+                    <p
+                      className={`truncate text-xs ${
+                        r.health!.worst === "severe"
+                          ? "text-[var(--danger)]"
+                          : "text-[var(--ink-muted)]"
+                      }`}
+                    >
+                      ⚠ {r.health!.issues.map((i) => i.detail).join(" · ")}
+                    </p>
+                  </div>
+                  <span className="shrink-0 text-xs text-[var(--ink-faint)]">
+                    {r.health!.worst !== "severe"
+                      ? "upozornění"
+                      : r.health!.override === "allow"
+                        ? "povoleno ručně"
+                        : "nehraje"}
+                  </span>
+                  <HealthActions row={r} onChanged={onDeleted} />
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
       </section>
     </div>
+  );
+}
+
+/** Zdraví skladby: povolit do rotace / zrušit povolení / znovu zkontrolovat. */
+function HealthActions({
+  row,
+  onChanged,
+}: {
+  row: LibraryStatsRow;
+  onChanged: () => void;
+}) {
+  const [busy, setBusy] = useState<null | "allow" | "block" | "recheck">(null);
+  const [error, setError] = useState<string | null>(null);
+  const severe = row.health?.worst === "severe";
+  const allowed = row.health?.override === "allow";
+
+  const run = async (action: "allow" | "block" | "recheck") => {
+    setBusy(action);
+    setError(null);
+    try {
+      const res = await fetch("/api/radio/stats/health", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uuid: row.uuid, action }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) setError(data.error ?? "Nepovedlo se.");
+      else onChanged();
+    } catch {
+      setError("Nepovedlo se.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <span className="flex shrink-0 items-center gap-3">
+      {error ? (
+        <span className="text-xs text-[var(--danger)]" title={error}>
+          chyba
+        </span>
+      ) : null}
+      {severe ? (
+        allowed ? (
+          <TextButton
+            disabled={busy !== null}
+            title="Zrušit ruční povolení — rotace ji zase vynechá"
+            onClick={() => void run("block")}
+          >
+            {busy === "block" ? "…" : "Vyřadit"}
+          </TextButton>
+        ) : (
+          <TextButton
+            disabled={busy !== null}
+            title="Pustit do rotace i přes problém (vratné)"
+            onClick={() => void run("allow")}
+          >
+            {busy === "allow" ? "…" : "Povolit"}
+          </TextButton>
+        )
+      ) : null}
+      <TextButton
+        disabled={busy !== null}
+        title="Znovu změřit soubor (ticho, zkrácení, hlasitost) — nový výsledek ruční povolení zruší"
+        onClick={() => void run("recheck")}
+      >
+        {busy === "recheck" ? "Kontroluji…" : "Zkontrolovat"}
+      </TextButton>
+    </span>
   );
 }
 
@@ -1974,18 +2521,16 @@ function ImportTab({ onDone }: { onDone: () => void }) {
     return () => clearTimeout(first);
   }, [loadJobs]);
 
-  useEffect(() => {
-    if (!anyActive) return;
-    const timer = setInterval(() => void loadJobs(), 1500);
-    return () => clearInterval(timer);
-  }, [anyActive, loadJobs]);
+  useVisiblePoll(loadJobs, 1500, { enabled: anyActive, immediate: false });
 
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    const link = url.trim();
-    if (!link) return;
+  /** Vytáhne Spotify odkazy z libovolného textu (jeden odkaz, seznam po řádcích i celý JSON z návrhů). */
+  function extractLinks(text: string): string[] {
+    const found = text.match(/https:\/\/open\.spotify\.com\/(?:intl-[a-z]+\/)?(?:track|album|playlist)\/[A-Za-z0-9]+/g) ?? [];
+    return [...new Set(found)];
+  }
+
+  async function importOne(link: string) {
     const key = ++keyRef.current;
-    setUrl("");
     setSubmitting((s) => [...s, { key, url: link }]);
     try {
       const res = await fetch("/api/import", {
@@ -2010,6 +2555,29 @@ function ImportTab({ onDone }: { onDone: () => void }) {
     }
   }
 
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    const raw = url.trim();
+    if (!raw) return;
+    // Víc odkazů najednou (seznam / JSON z návrhů) → jeden po druhém; server je řadí do fronty.
+    const links = extractLinks(raw);
+    setUrl("");
+    if (!links.length) {
+      setErrors((list) => [...list, { key: ++keyRef.current, url: raw.slice(0, 80), text: "Nenašel jsem žádný Spotify odkaz." }]);
+      return;
+    }
+    for (const link of links) await importOne(link);
+  }
+
+  async function loadFile(file: File | undefined) {
+    if (!file) return;
+    try {
+      setUrl(await file.text());
+    } catch {
+      setErrors((list) => [...list, { key: ++keyRef.current, url: file.name, text: "Soubor se nepodařilo přečíst." }]);
+    }
+  }
+
   const active = jobs.filter(isActive);
   const totals = active.reduce(
     (acc, j) => ({ done: acc.done + j.completed, all: acc.all + j.total }),
@@ -2024,22 +2592,36 @@ function ImportTab({ onDone }: { onDone: () => void }) {
   return (
     <section>
       <p className="mb-6 max-w-lg text-sm text-[var(--ink-muted)]">
-        Vkládej odkazy na skladby, alba nebo playlisty ze Spotify klidně jeden
-        po druhém — řadí se do fronty a stahují postupně. Delší playlist (až 500
-        skladeb) se sám rozdělí na části po 50.
+        Vkládej odkazy na skladby, alba nebo playlisty ze Spotify — klidně
+        víc najednou (jeden na řádek) nebo celý soubor s návrhy ze studia. Řadí
+        se do fronty a stahují postupně. Delší playlist (až 500 skladeb) se sám
+        rozdělí na části po 50.
       </p>
       <form
         onSubmit={submit}
         className="flex flex-col gap-3 sm:flex-row sm:items-end"
       >
-        <input
-          type="url"
+        <textarea
           required
+          rows={url.includes("\n") || url.length > 90 ? 5 : 1}
           value={url}
           onChange={(e) => setUrl(e.target.value)}
-          placeholder="https://open.spotify.com/playlist/…"
-          className="min-w-0 flex-1 border-b border-[var(--line-strong)] bg-transparent py-2 text-sm outline-none placeholder:text-[var(--ink-faint)] focus:border-[var(--accent)]"
+          placeholder="https://open.spotify.com/playlist/… (víc odkazů = každý na nový řádek)"
+          aria-label="Spotify odkazy na skladby, alba nebo playlisty"
+          className="min-w-0 flex-1 resize-y border-b border-[var(--line-strong)] bg-transparent py-2 text-sm outline-none placeholder:text-[var(--ink-faint)] focus:border-[var(--accent)]"
         />
+        <label className="cursor-pointer text-xs text-[var(--ink-muted)] underline-offset-2 hover:underline">
+          Načíst ze souboru
+          <input
+            type="file"
+            accept=".json,.txt,application/json,text/plain"
+            className="sr-only"
+            onChange={(e) => {
+              void loadFile(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </label>
         <OutlineButton type="submit" primary disabled={!url.trim()}>
           {anyActive ? "Přidat do fronty" : "Stáhnout"}
         </OutlineButton>
@@ -2203,9 +2785,10 @@ function SystemTab({
   const [job, setJob] = useState<RemasterJob | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!job || job.status !== "running") return;
-    const timer = setInterval(async () => {
+  const remasterRunning = job?.status === "running";
+  useVisiblePoll(
+    async () => {
+      if (!job) return;
       try {
         const res = await fetch(`/api/library/remaster?id=${job.id}`);
         const data = (await res.json()) as { job?: RemasterJob };
@@ -2215,9 +2798,10 @@ function SystemTab({
       } catch {
         // ignore
       }
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [job, onRemasterDone]);
+    },
+    1500,
+    { enabled: remasterRunning, immediate: false, resetKey: job?.id },
+  );
 
   async function start(force: boolean) {
     setError(null);
@@ -2339,6 +2923,112 @@ function SystemTab({
           </div>
         ) : null}
       </section>
+
+      <EmbedCard />
+      <AuditLog />
     </div>
+  );
+}
+
+/** Karta s kódem pro vložení mini přehrávače (/embed) na cizí web. */
+function EmbedCard() {
+  const [stationParam, setStationParam] = useState("");
+  useEffect(() => {
+    // U ne-výchozí stanice musí kód obsahovat ?station=<id>, jinak embed ukáže výchozí.
+    fetch("/api/stations", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d: { stations?: { id: string; current?: boolean }[] }) => {
+        const list = d.stations ?? [];
+        const cur = list.find((x) => x.current);
+        setStationParam(cur && list.length > 1 && cur.id !== list[0]?.id ? `?station=${cur.id}` : "");
+      })
+      .catch(() => {});
+  }, []);
+  const [origin, setOrigin] = useState("");
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setOrigin(window.location.origin), 0);
+    return () => clearTimeout(t);
+  }, []);
+  const code = `<iframe src="${origin}/embed${stationParam}" width="100%" height="140" frameborder="0" allow="autoplay"></iframe>`;
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // schránka nedostupná — kód jde označit ručně
+    }
+  }
+  return (
+    <section>
+      <SectionTitle>Embed widget</SectionTitle>
+      <p className="mb-3 max-w-lg text-sm text-[var(--ink-muted)]">
+        Mini přehrávač „Právě hraje“ pro vložení na jiný web.
+      </p>
+      <textarea
+        readOnly
+        value={code}
+        rows={3}
+        onFocus={(e) => e.currentTarget.select()}
+        className="block w-full resize-none rounded-md border border-[var(--line-strong)] bg-[var(--bg-deep)] p-3 font-[family-name:var(--font-mono)] text-xs text-[var(--ink)]"
+      />
+      <div className="mt-2">
+        <OutlineButton onClick={() => void copy()}>{copied ? "Zkopírováno" : "Kopírovat kód"}</OutlineButton>
+      </div>
+    </section>
+  );
+}
+
+type AuditEntry = { ts: number | string; action: string; detail?: string; ip?: string };
+
+/** Panel „Akce moderátora“ — posledních 100 záznamů; tolerantní na chybějící route. */
+function AuditLog() {
+  const [entries, setEntries] = useState<AuditEntry[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const res = await fetch("/api/studio/audit?limit=100", { cache: "no-store" });
+        if (!res.ok) throw new Error(String(res.status));
+        const data = (await res.json()) as { entries?: AuditEntry[] };
+        if (alive) setEntries(Array.isArray(data.entries) ? data.entries : []);
+      } catch {
+        if (alive) setFailed(true);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const fmt = (ts: number | string) => {
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime())
+      ? String(ts)
+      : d.toLocaleString("cs-CZ", { timeZone: "Europe/Prague", dateStyle: "short", timeStyle: "medium" });
+  };
+  return (
+    <section>
+      <SectionTitle>Akce moderátora</SectionTitle>
+      {failed ? (
+        <p className="text-sm text-[var(--ink-muted)]">Záznam akcí se nepodařilo načíst.</p>
+      ) : !entries ? (
+        <p className="text-sm text-[var(--ink-muted)]">Načítám…</p>
+      ) : !entries.length ? (
+        <p className="text-sm text-[var(--ink-muted)]">Zatím žádné záznamy.</p>
+      ) : (
+        <ul className="max-h-96 divide-y divide-[var(--line)] overflow-y-auto text-sm">
+          {entries.map((e, i) => (
+            <li key={`${e.ts}-${i}`} className="flex flex-wrap gap-x-3 gap-y-0.5 py-2">
+              <span className="shrink-0 tabular-nums text-[var(--ink-faint)]">{fmt(e.ts)}</span>
+              <span className="font-semibold text-[var(--ink)]">{e.action}</span>
+              {e.detail ? <span className="min-w-0 break-words text-[var(--ink-muted)]">{e.detail}</span> : null}
+              {e.ip ? <span className="ml-auto text-xs text-[var(--ink-faint)]">{e.ip}</span> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }

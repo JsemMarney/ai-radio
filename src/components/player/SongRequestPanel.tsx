@@ -1,9 +1,24 @@
 "use client";
 
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import dynamic from "next/dynamic";
+import { stationStorageKey } from "@/lib/station-client";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
 import type { RadioNowPlaying, RequestStatusView } from "@/lib/types";
 import { Cover, LogRow } from "@/components/player/BroadcastUi";
-import { type RecordedVoice, VoiceRecorder } from "@/components/player/VoiceRecorder";
+import type { RecordedVoice } from "@/components/player/VoiceRecorder";
+
+// Nahrávání hlasovky je potřeba až ve formuláři přání — vlastní chunk mimo první načtení.
+const loadVoiceRecorder = () => import("@/components/player/VoiceRecorder");
+const VoiceRecorder = dynamic(() => loadVoiceRecorder().then((m) => m.VoiceRecorder), {
+  // Stejná výška jako výchozí stav (nadpis + tlačítko 44 px) — bez poskočení formuláře.
+  loading: () => (
+    <div className="text-xs text-[var(--ink-muted)]" aria-hidden>
+      <p>&nbsp;</p>
+      <div className="mt-2 min-h-[44px]" />
+    </div>
+  ),
+});
 
 const MY_REQUESTS_KEY = "ai-radio-my-requests";
 const FROM_KEY = "ai-radio-request-from";
@@ -12,7 +27,7 @@ type Stored = { id: string; at: number };
 
 function readMine(): Stored[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(MY_REQUESTS_KEY) ?? "[]") as Stored[];
+    const raw = JSON.parse(localStorage.getItem(stationStorageKey(MY_REQUESTS_KEY)) ?? "[]") as Stored[];
     const dayAgo = Date.now() - 24 * 3600 * 1000;
     return raw.filter((r) => r && typeof r.id === "string" && r.at > dayAgo).slice(0, 10);
   } catch {
@@ -22,7 +37,7 @@ function readMine(): Stored[] {
 
 function saveMine(list: Stored[]): void {
   try {
-    localStorage.setItem(MY_REQUESTS_KEY, JSON.stringify(list.slice(0, 10)));
+    localStorage.setItem(stationStorageKey(MY_REQUESTS_KEY), JSON.stringify(list.slice(0, 10)));
   } catch {
     // storage nedostupný
   }
@@ -73,12 +88,16 @@ export function SongRequestPanel({
     return () => clearTimeout(t);
   }, [pick]);
 
+  // Odpovědi hledání můžou dorazit mimo pořadí — platí jen ta k poslednímu dotazu.
+  const loadSeqRef = useRef(0);
   const load = useCallback(async (search: string) => {
+    const seq = ++loadSeqRef.current;
     try {
       const params = new URLSearchParams({ limit: "30" });
       if (search.trim()) params.set("search", search.trim());
       const res = await fetch(`/api/radio/requests?${params}`, { cache: "no-store" });
       const data = (await res.json()) as { enabled?: boolean; tracks?: RadioNowPlaying[] };
+      if (seq !== loadSeqRef.current) return;
       setEnabled(Boolean(data.enabled));
       setTracks(data.tracks ?? []);
     } catch {
@@ -90,6 +109,12 @@ export function SongRequestPanel({
     const timer = setTimeout(() => void load(query), query ? 250 : 0);
     return () => clearTimeout(timer);
   }, [query, load]);
+
+  // Chunk hlasovky stáhnout v klidu dopředu — po výběru písničky už se na nic nečeká.
+  useEffect(() => {
+    const t = setTimeout(() => void loadVoiceRecorder().catch(() => {}), 3_000);
+    return () => clearTimeout(t);
+  }, []);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -104,28 +129,22 @@ export function SongRequestPanel({
   }, []);
 
   // Stav vlastních přání — dokud nějaké čeká nebo jde na řadu.
-  useEffect(() => {
-    if (!mine.length) return;
-    let stop = false;
-    const poll = async () => {
+  useVisiblePoll(
+    async () => {
       try {
         const res = await fetch(
           `/api/radio/requests/status?ids=${mine.map((m) => m.id).join(",")}`,
           { cache: "no-store" },
         );
         const data = (await res.json()) as { requests?: RequestStatusView[] };
-        if (!stop) setStatuses(data.requests ?? []);
+        setStatuses(data.requests ?? []);
       } catch {
         // offline
       }
-    };
-    void poll();
-    const timer = setInterval(() => void poll(), 10_000);
-    return () => {
-      stop = true;
-      clearInterval(timer);
-    };
-  }, [mine]);
+    },
+    10_000,
+    { enabled: mine.length > 0, resetKey: mine },
+  );
 
   if (enabled === false) {
     return (
@@ -182,7 +201,7 @@ export function SongRequestPanel({
 
       {statuses.length ? (
         <div className="mb-6">
-          <p className="mb-1 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">Tvoje přání</p>
+          <p className="mb-1 text-sm font-medium text-[var(--ink-muted)]">Tvoje přání</p>
           <ul>
             {statuses.map((r) => {
               const s = statusText(r);
@@ -264,14 +283,15 @@ export function SongRequestPanel({
         </form>
       ) : (
         <>
-          <p id="request-hint" className="mb-3 text-sm text-[var(--ink-muted)]">
-            Vyber písničku — k přání můžeš připsat vzkaz i nahrát hlasovku 🎙
+          <p id="request-hint" className="sr-only">
+            Vyber písničku — k přání můžeš připsat vzkaz i nahrát hlasovku
           </p>
           <input
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Hledej interpreta nebo skladbu…"
+            aria-label="Hledat interpreta nebo skladbu"
             aria-describedby="request-hint"
             className="w-full rounded-md border border-[var(--line-strong)] bg-[var(--bg-deep)] px-4 py-2.5 text-sm text-[var(--ink)] outline-none placeholder:text-[var(--ink-faint)] focus:border-[var(--accent)]"
           />

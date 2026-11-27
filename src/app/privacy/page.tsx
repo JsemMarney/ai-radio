@@ -1,106 +1,167 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ContactLine, LegalPage } from "@/components/legal/LegalPage";
-import { getStationConfig } from "@/lib/station-config";
+import { getRequestStationConfig } from "@/lib/station-request";
+import { stationShareMetadata } from "@/lib/station-metadata";
 
-export const metadata: Metadata = { title: "Privacy Policy" };
+export async function generateMetadata(): Promise<Metadata> {
+  const station = await getRequestStationConfig();
+  return {
+    title: `Zásady ochrany osobních údajů — ${station.name}`,
+    ...stationShareMetadata(station, { pathname: "/privacy" }),
+  };
+}
 
-export default function PrivacyPage() {
-  const { name } = getStationConfig();
+export default async function PrivacyPage() {
+  const { name } = await getRequestStationConfig();
   return (
-    <LegalPage title="Privacy Policy" updated="13 November 2026">
+    <LegalPage title="Zásady ochrany osobních údajů" updated="20. listopadu 2026">
       <p>
-        {name} is a small, non-commercial internet radio. We collect as little as possible: there are no
-        listener accounts, no advertising and no tracking or analytics cookies. This page explains what we
-        process when you listen or send us something, and why.
+        {name} je malé internetové rádio. Nemá uživatelské účty, nezobrazuje reklamu a nepoužívá analytické ani
+        marketingové cookies. Tato stránka popisuje, jaké údaje při poslechu a při odesílání přání, vzkazů či
+        hlasovek zpracováváme, proč a komu je případně předáváme.
       </p>
 
-      <h2>1. Listening to the stream</h2>
+      <h2>1. Správce údajů</h2>
+      <p>
+        Správcem je provozovatel rádia. Kontakt: <ContactLine />.
+      </p>
+
+      <h2>2. Poslech streamu</h2>
       <ul>
         <li>
-          To deliver audio, our server necessarily sees your IP address and basic technical data your browser
-          sends (such as the user agent). We use the IP address only while you are connected, to limit how many
-          streams a single address can open (protection against abuse). We do not keep it in a listener log.
+          Aby server mohl vysílat zvuk, vidí vaši IP adresu a základní technické údaje, které posílá prohlížeč
+          (například User-Agent). IP adresu používáme k omezení počtu souběžných přehrávání z jedné adresy
+          (ochrana před zneužitím) a po dobu spojení ji držíme jen v paměti serveru. Seznam posluchačů s IP
+          adresami neukládáme do souboru.
         </li>
         <li>
-          We count how many people are listening at a given time. These counts are anonymous numbers (for
-          example “12 listeners at 18:00”) and contain no personal data.
+          Počítáme, kolik lidí poslouchá. Ukládáme pouze anonymní čísla (např. „12 posluchačů v 18:00“, „za den poslouchalo 80 různých lidí“): hodinová
+          čísla asi 35 dní, denní souhrnná čísla až 13 měsíců. Neobsahují osobní údaje; k určení „různých lidí“
+          slouží jen krátkodobý otisk (hash) v paměti serveru, který se každou půlnoc zahodí a na disk se neukládá.
+        </li>
+        <li>
+          Webový server a případná reverzní proxy nebo CDN před ním mohou podle svého nastavení běžně
+          zaznamenávat přístupy včetně IP adresy do provozních logů. Délku jejich uchování nastavuje
+          provozovatel serveru.
         </li>
       </ul>
 
-      <h2>2. Song requests and suggestions</h2>
-      <p>When you request a song or suggest a new one, we store what you send:</p>
+      <h2>3. Přání písniček, návrhy, vzkazy a hlasovky</h2>
+      <p>Když pošlete přání, návrh písničky nebo vzkaz do studia, ukládáme:</p>
       <ul>
-        <li>the song you picked or suggested,</li>
-        <li>an optional name or nickname and an optional message (dedication),</li>
-        <li>an optional voice note, if you record one,</li>
-        <li>the time of sending.</li>
+        <li>vybranou nebo navrženou písničku,</li>
+        <li>volitelnou přezdívku (max. 40 znaků) a volitelný text či věnování (max. 300 znaků),</li>
+        <li>volitelnou hlasovku (max. 30 s, zvuk se uloží jako MP3),</li>
+        <li>čas odeslání.</li>
       </ul>
       <p>
-        Requests are reviewed by the station team. An approved request may be{" "}
-        <strong>mentioned on air</strong>: the song is played and your name and message (or your voice note) may
-        be read out or played to everyone listening. Please do not include anything you would not want
-        broadcast. To prevent spam, your IP address is used temporarily to limit how many requests can be sent
-        in a short time.
+        Text se před uložením kontroluje filtrem vulgarismů (sprostá slova se vyhvězdičkují) a odkazy se
+        odmítají. Přání zpravidla schvaluje moderátor, než se zařadí do vysílání. Schválené přání{" "}
+        <strong>může zaznít v éteru</strong>: skladba se zahraje a vaše jméno, text nebo hlasovka mohou být
+        přečteny či přehrány všem posluchačům. Neposílejte nic, co byste nechtěli zveřejnit. Vzkazy do studia
+        čte tým stanice a moderátor na ně může odpovědět; odpověď se zobrazí na webu u vašeho vzkazu. Přání s hlasovkou se do vysílání zařadí až po ručním schválení
+        týmem stanice a hlasovka posluchače se maže nejdéle po 7 dnech.
+      </p>
+      <p>
+        K omezení spamu si server dočasně pamatuje IP adresu spolu s počtem odeslání (přání: výchozí 1 za hodinu,
+        návrhy: 5 za hodinu, vzkazy: 3 za 10 minut). Tato počítadla jsou jen v paměti a po restartu serveru
+        zmizí.
       </p>
 
-      <h2>3. AI presenters and service providers</h2>
+      <h2>4. Otázka dne, kvíz a žebříček</h2>
       <p>
-        Some on-air segments are written and voiced with the help of AI. For a single segment, the following
-        providers may receive the information it needs, for example the song title, your name and message from
-        an approved request, or the audio of a voice note:
+        Pokud odpovíte na otázku dne nebo se zapojíte do kvízu, uložíme přezdívku, odpověď a čas. Aby šlo
+        omezit opakované hlasování, ukládáme také <strong>jednosměrný otisk (hash)</strong> vaší sítě a
+        zařízení, ze kterého nelze IP adresu zpětně přečíst. Odpovědi se mohou číst v éteru a jména se mohou
+        objevit v týdenním žebříčku. Moderátor může odpovědi skrýt.
+      </p>
+
+      <h2>5. Moderátoři jsou umělá inteligence</h2>
+      <p>
+        <strong>Hlasy moderátorů a jejich texty jsou vytvářeny umělou inteligencí.</strong> Nejde o skutečné
+        lidi. Texty mohou obsahovat chyby. Aby moderátor mohl na vaše přání, vzkaz, odpověď nebo hlasovku
+        reagovat, využíváme externí služby a odesíláme jim potřebný obsah:
       </p>
       <ul>
-        <li>a text-generation provider (NVIDIA API Catalog or Anthropic), to write the presenter’s script,</li>
-        <li>ElevenLabs, to turn the script into speech and to transcribe voice notes into text,</li>
-        <li>the hosting provider of our server, where the station runs and data is stored.</li>
+        <li>
+          <strong>generování textu</strong> – služby umělé inteligence; dostanou název písničky, přezdívku a text
+          přání nebo vzkazu, odpovědi na otázku dne a přepis hlasovky,
+        </li>
+        <li>
+          <strong>hlas a přepis</strong> – služba pro převod scénáře na hlas a hlasovek na text (zvuk hlasovky se
+          odesílá k přepisu),
+        </li>
+        <li>
+          <strong>hosting</strong> – poskytovatel serveru, na kterém stanice běží a kde jsou data uložena.
+        </li>
       </ul>
       <p>
-        Weather and news mentioned on air come from public sources (Open-Meteo, ČT24, iROZHLAS). No listener
-        data is sent to them.
+        Do těchto služeb neposíláme vaši IP adresu ani přístupové údaje. Někteří poskytovatelé mohou data
+        zpracovávat mimo EU podle vlastních podmínek. Počasí, svátky, zprávy a zajímavosti ve vysílání
+        pocházejí z veřejných zdrojů; data posluchačů se tam neposílají. Hledání písniček a jejich metadata
+        zajišťuje externí hudební katalog; náš server tam odesílá hledaný výraz. Obaly alb se v přehrávači mohou
+        načítat přímo ze serverů tohoto katalogu, které tak uvidí vaši IP adresu.
       </p>
 
-      <h2>4. Data stored in your browser</h2>
+      <h2>6. Upozornění (web push)</h2>
       <p>
-        The player saves a few settings only in your own browser (local storage), never on our server: volume,
-        stream quality, when you closed the “add to home screen” offer, the name you last used and a list of the
-        requests you sent (so you can see their status). You can delete them at any time by clearing this
-        site’s data in your browser. The installed app (PWA) also stores its icons so it can open offline.
-      </p>
-      <p>
-        The only cookie we set is a technical session cookie for the staff studio login. Listeners never receive
-        it.
+        Pokud si zapnete upozornění na kvíz, uložíme adresu vašeho push odběru (vydává ji push služba vašeho
+        prohlížeče, např. Google, Mozilla nebo Apple) a čas přihlášení. Upozornění nic dalšího neobsahují.
+        Odběr zrušíte vypnutím upozornění nebo v nastavení prohlížeče; neplatné odběry se při odesílání
+        automaticky mažou.
       </p>
 
-      <h2>5. How long we keep data</h2>
+      <h2>7. Údaje uložené ve vašem prohlížeči</h2>
       <p>
-        Requests, suggestions, messages and voice notes are kept only as long as needed to run the programme and
-        moderate the station, and are deleted when no longer needed. Anonymous listener statistics may be kept
-        longer.
+        Přehrávač ukládá několik nastavení pouze ve vašem prohlížeči (local storage), nikoli na server:
+        hlasitost, kvalitu streamu, odmítnutí nabídky „přidat na plochu“, naposledy použitou přezdívku, seznam
+        vašich odeslaných přání (aby šel vidět jejich stav), oblíbené skladby a náhodné identifikační číslo
+        zařízení pro kvíz a otázku dne. Smažete je vymazáním dat webu v prohlížeči. Nainstalovaná aplikace (PWA)
+        si ukládá ikony a logo, aby se otevřela i bez připojení; stream ani data se nekešují.
+      </p>
+      <p>
+        Jediná cookie, kterou web nastavuje, je technická přihlašovací cookie do redakčního studia (platnost 7
+        dní). Posluchačům se nenastavuje. Protože jde o nezbytnou cookie, souhlas se nevyžaduje. Přihlášení do
+        studia je omezeno počtem pokusů; při neúspěšných pokusech se IP adresa ukládá asi 15 minut.
       </p>
 
-      <h2>6. Legal basis and your rights</h2>
+      <h2>8. Jak dlouho údaje uchováváme</h2>
+      <ul>
+        <li>Hlasovky: nejdéle 7 dní, poté se automaticky smažou.</li>
+        <li>Vzkazy do studia: uchovává se posledních 100 vzkazů, starší se přepíšou; tým je může smazat dříve.</li>
+        <li>Návrhy písniček: uchovává se posledních 200 návrhů; tým je může odmítnout a smazat dříve.</li>
+        <li>Přání ve frontě: do zahrání nebo odmítnutí; přání, které zazní, se z fronty odstraní.</li>
+        <li>Odpovědi na otázku dne a žebříček: po dobu aktuální otázky a týdne.</li>
+        <li>Anonymní statistiky posluchačů: hodinová čísla asi 35 dní, denní souhrnná čísla až 13 měsíců.</li>
+        <li>Push odběry: do odhlášení nebo do zjištění, že jsou neplatné (nejvýše 5000).</li>
+        <li>Počítadla omezení spamu: jen v paměti serveru.</li>
+        <li>Zálohy serveru: mohou obsahovat výše uvedená data po dobu uchování záloh.</li>
+      </ul>
+
+      <h2>9. Právní základ a vaše práva</h2>
       <p>
-        We process what you send us because you chose to send it (to have it played or considered), and we
-        process technical data to deliver the stream and protect it from abuse (legitimate interest). Under the
-        GDPR you may ask what we hold about you, ask for correction or deletion, object to processing, and
-        complain to your data protection authority (in the Czech Republic: Úřad pro ochranu osobních údajů,
-        uoou.gov.cz).
+        Co nám pošlete, zpracováváme na základě vašeho jednání, kterým obsah dobrovolně odesíláte (čl. 6 odst. 1
+        písm. b) a a) GDPR); technické údaje pro doručení streamu a ochranu před zneužitím na základě
+        oprávněného zájmu (čl. 6 odst. 1 písm. f) GDPR). Podle GDPR máte právo na přístup, opravu a výmaz,
+        omezení zpracování, vznesení námitky a přenositelnost a právo odvolat souhlas. Máte také právo podat
+        stížnost u Úřadu pro ochranu osobních údajů (ÚOOÚ, Pplk. Sochora 27, Praha 7, uoou.gov.cz).
       </p>
       <p>
-        To exercise your rights or ask anything about privacy, contact us via <ContactLine />.
+        Protože neukládáme účty, při žádosti uveďte přezdívku, přibližný čas a obsah, o který jde, abychom ho
+        dokázali dohledat. Kontakt: <ContactLine />.
       </p>
 
-      <h2>7. Children</h2>
+      <h2>10. Děti</h2>
       <p>
-        The radio is for a general audience. If you are under 16, please do not send your voice or personal
-        details without a parent’s permission.
+        Rádio je určeno široké veřejnosti. Pokud je vám méně než 16 let, neposílejte hlas ani osobní údaje bez
+        souhlasu rodiče či zákonného zástupce.
       </p>
 
-      <h2>8. Changes</h2>
+      <h2>11. Změny</h2>
       <p>
-        We may update this policy when the station changes. The date at the top shows the latest version. See
-        also our <Link href="/terms">Terms of Use</Link>.
+        Zásady můžeme při změně stanice aktualizovat; aktuální verzi poznáte podle data nahoře. Viz také{" "}
+        <Link href="/terms">Podmínky použití</Link>.
       </p>
     </LegalPage>
   );

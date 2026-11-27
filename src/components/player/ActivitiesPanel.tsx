@@ -1,35 +1,55 @@
 "use client";
 
+import type { PublicQuiz } from "@/lib/radio-engine";
+import { stationStorageKey } from "@/lib/station-client";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
-import { clientId, FROM_KEY, read, write } from "@/components/player/QuizPanel";
-import { QuizNotify } from "@/components/player/QuizNotify";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
+import { clientId, FROM_KEY, QuizPanel, read, write } from "@/components/player/QuizPanel";
 
 const ANSWER_KEY = "ai-radio-day-answer";
 
-type Board = { week: string; top: { name: string; points: number }[] };
-type Question = { date: string; text: string; open: boolean; read: boolean; answers: number };
+type Question = {
+  date: string;
+  text: string;
+  open: boolean;
+  closesAt?: number;
+  closed?: boolean;
+  read: boolean;
+  answers: number;
+};
+
+/** „zbývá 2 h 15 min“ / „zbývá 12 min“ do konce sběru odpovědí. */
+function untilClose(closesAt: number | undefined, now: number): string | null {
+  if (!closesAt || closesAt <= now) return null;
+  const min = Math.ceil((closesAt - now) / 60_000);
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return h ? `zbývá ${h} h${m ? ` ${m} min` : ""}` : `zbývá ${m} min`;
+}
 
 const inputClass =
   "mt-1 block w-full border-b border-[var(--line-strong)] bg-transparent py-1.5 text-sm text-[var(--ink)] outline-none placeholder:text-[var(--ink-faint)] focus:border-[var(--accent)]";
 
-function pts(n: number): string {
-  return `${n} ${n === 1 ? "bod" : n >= 2 && n <= 4 ? "body" : "bodů"}`;
-}
-
 function readMyAnswer(date: string): string | null {
   try {
-    const raw = JSON.parse(read(ANSWER_KEY) ?? "null") as { date: string; text: string } | null;
+    const raw = JSON.parse(read(stationStorageKey(ANSWER_KEY)) ?? "null") as { date: string; text: string } | null;
     return raw && raw.date === date ? raw.text : null;
   } catch {
     return null;
   }
 }
 
-/** Záložka „Kvíz“: otázka dne (odpověď z webu) a týdenní žebříček kvízu. */
-export function ActivitiesPanel() {
-  const [board, setBoard] = useState<Board | null>(null);
+/** Záložka „Kvíz“: otázka dne (odpověď z webu). */
+export function ActivitiesPanel({
+  preview,
+  previewQuiz,
+}: {
+  preview?: "empty" | "open" | "closed";
+  previewQuiz?: PublicQuiz;
+} = {}) {
   const [question, setQuestion] = useState<Question | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [now, setNow] = useState(0);
   const [name, setName] = useState("");
   const [text, setText] = useState("");
   const [mine, setMine] = useState<string | null>(null);
@@ -37,10 +57,26 @@ export function ActivitiesPanel() {
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
+    setNow(Date.now());
+    // Náhled pro vývoj (/dev/quiz-preview): vymyšlená data, nic se neposílá na server.
+    if (preview) {
+      const now = Date.now();
+      setQuestion({
+        date: "preview",
+        text: "Na čí koncert byste chtěli jít?",
+        open: preview !== "closed",
+        closed: preview === "closed",
+        closesAt: now + 6 * 3600_000,
+        read: false,
+        answers: 12,
+      });
+      setMine(preview === "empty" ? null : "Chtěl bych na koncert Řezníka, protože má fakt super hudbu.");
+      setLoaded(true);
+      return;
+    }
     try {
       const res = await fetch("/api/radio/activities", { cache: "no-store" });
-      const data = (await res.json()) as { board?: Board; question?: Question | null };
-      setBoard(data.board ?? null);
+      const data = (await res.json()) as { question?: Question | null };
       setQuestion(data.question ?? null);
       if (data.question) setMine(readMyAnswer(data.question.date));
     } catch {
@@ -48,26 +84,19 @@ export function ActivitiesPanel() {
     } finally {
       setLoaded(true);
     }
-  }, []);
+  }, [preview]);
 
   useEffect(() => {
-    const first = setTimeout(() => {
-      setName(read(FROM_KEY) ?? "");
-      void load();
-    }, 0);
-    // Otázka i body přibývají během vysílání → obnovit, když je stránka vidět.
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void load();
-    }, 30_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, [load]);
+    const t = setTimeout(() => setName(read(FROM_KEY) ?? ""), 0);
+    return () => clearTimeout(t);
+  }, []);
+
+  // Otázka i body přibývají během vysílání → obnovit, když je stránka vidět.
+  useVisiblePoll(load, 30_000);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!question || busy) return;
+    if (!question || busy || preview) return;
     const answer = text.trim();
     if (answer.length < 2) {
       setError("Napiš odpověď.");
@@ -87,7 +116,7 @@ export function ActivitiesPanel() {
         return;
       }
       if (name.trim()) write(FROM_KEY, name.trim());
-      write(ANSWER_KEY, JSON.stringify({ date: question.date, text: answer }));
+      write(stationStorageKey(ANSWER_KEY), JSON.stringify({ date: question.date, text: answer }));
       setMine(answer);
       setText("");
     } catch {
@@ -98,10 +127,24 @@ export function ActivitiesPanel() {
   }
 
   return (
-    <div className="space-y-6">
-      <QuizNotify />
-      <section>
-        <h3 className="label mb-2">Otázka dne</h3>
+    <div className="space-y-4">
+      {/* Běžící kvíz je ve stejném stylu jako otázka dne — obojí v jedné záložce. */}
+      <QuizPanel preview={previewQuiz} />
+      <section className="rounded-lg border border-[var(--line)] bg-[var(--bg-panel)] p-4">
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <h3 className="label">Otázka dne</h3>
+          {question ? (
+            <span
+              className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                question.open && !question.closed
+                  ? "bg-[var(--accent)]/20 text-[var(--accent-soft)]"
+                  : "bg-[var(--line)] text-[var(--ink-muted)]"
+              }`}
+            >
+              {question.read ? "Přečteno ve vysílání" : question.closed || !question.open ? "Uzavřeno" : "Otevřeno"}
+            </span>
+          ) : null}
+        </div>
         {!loaded ? (
           <p className="text-sm text-[var(--ink-muted)]">Načítám…</p>
         ) : !question ? (
@@ -110,15 +153,29 @@ export function ActivitiesPanel() {
           </p>
         ) : (
           <>
-            <p className="text-base font-semibold leading-snug text-[var(--ink)]">{question.text}</p>
-            {mine ? (
-              <p className="mt-2 text-sm text-[var(--ink-muted)]">
-                Tvoje odpověď: <span className="text-[var(--ink)]">{mine}</span>
-                {question.read ? "" : " · nejlepší odpovědi přečteme ve vysílání."}
+            <p className="text-lg font-semibold leading-snug text-[var(--ink)]">{question.text}</p>
+            {question.open && question.closesAt && !question.closed ? (
+              <p className="mt-1 text-xs text-[var(--ink-faint)]">
+                Odpovědi do{" "}
+                {new Date(question.closesAt).toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Prague" })}
+                {untilClose(question.closesAt, now) ? ` · ${untilClose(question.closesAt, now)}` : ""}
               </p>
+            ) : null}
+            {mine ? (
+              <div className="mt-3 rounded-md border-l-2 border-[var(--accent)] bg-[var(--bg-deep)] px-3 py-2">
+                <p className="text-xs text-[var(--ink-muted)]">Tvoje odpověď</p>
+                <p className="mt-0.5 text-sm text-[var(--ink)]">{mine}</p>
+                {question.read ? null : (
+                  <p className="mt-1 text-xs text-[var(--ink-muted)]">Nejlepší odpovědi přečteme ve vysílání.</p>
+                )}
+              </div>
             ) : question.read ? (
               <p className="mt-2 text-sm text-[var(--ink-muted)]">
                 Odpovědi jsme už přečetli ve vysílání. Zítra je nová otázka.
+              </p>
+            ) : question.closed ? (
+              <p className="mt-2 text-sm text-[var(--ink-muted)]">
+                Odpovědi se sbíraly do uzávěrky. Nejlepší přečteme ve vysílání, zítra bude nová otázka.
               </p>
             ) : (
               <form onSubmit={submit} className="mt-2 space-y-3">
@@ -164,33 +221,6 @@ export function ActivitiesPanel() {
             ) : null}
           </>
         )}
-      </section>
-
-      <section>
-        <h3 className="label mb-2">Kvízový žebříček týdne</h3>
-        {board?.top.length ? (
-          <ol className="divide-y divide-[var(--line)]">
-            {board.top.map((row, i) => (
-              <li key={`${row.name}-${i}`} className="flex items-center gap-3 py-2 text-sm">
-                <span
-                  className={`w-6 shrink-0 text-right tabular-nums ${i < 3 ? "font-bold text-[var(--accent-soft)]" : "text-[var(--ink-faint)]"}`}
-                >
-                  {i + 1}.
-                </span>
-                <span className="min-w-0 flex-1 truncate text-[var(--ink)]">{row.name}</span>
-                <span className="shrink-0 tabular-nums text-[var(--ink-muted)]">{pts(row.points)}</span>
-              </li>
-            ))}
-          </ol>
-        ) : (
-          <p className="text-sm text-[var(--ink-muted)]">
-            Tenhle týden zatím nikdo nebodoval.
-          </p>
-        )}
-        <p className="mt-3 text-xs text-[var(--ink-faint)]">
-          Bod za každou trefu v kvízu (tip se jménem). Kvíz se objeví nahoře, když ho moderátor vyhlásí. Vítěze
-          týdne vyhlásíme v neděli večer.
-        </p>
       </section>
     </div>
   );

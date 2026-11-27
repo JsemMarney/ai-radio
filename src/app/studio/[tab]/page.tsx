@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { getStationConfig } from "@/lib/station-config";
+import { getRequestStationConfig, getStationSwitcherList } from "@/lib/station-request";
 import { STUDIO_TABS } from "@/lib/page-tabs";
 import { StudioClient } from "../StudioClient";
 
@@ -16,5 +16,6 @@ export default async function StudioTabPage({ params }: Props) {
   const { tab } = await params;
   const t = STUDIO_TABS.find((x) => x.slug === tab && x.slug);
   if (!t) notFound();
-  return <StudioClient station={getStationConfig()} initialTab={t.tab} />;
+  const [station, stations] = await Promise.all([getRequestStationConfig(), getStationSwitcherList()]);
+  return <StudioClient station={station} stations={stations} initialTab={t.tab} />;
 }

@@ -1,6 +1,9 @@
 import { brokerStream } from "@/lib/radio-broker";
-import { verifySignedPath } from "@/lib/link-signing";
-import { acquireStreamSlot, clientIp } from "@/lib/stream-guard";
+import { streamSigningKey, verifySignedPath } from "@/lib/link-signing";
+import { acquireStreamSlot, clampBurst, clientIp } from "@/lib/stream-guard";
+import { fallbackFingerprint } from "@/lib/login-rate-limit";
+import { LISTENER_KEY_HEADER, streamListenerKey } from "@/lib/listener-keys";
+import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,15 +15,14 @@ const ICY_HEADERS = [
   "icy-name",
   "icy-genre",
   "icy-br",
-  "icy-url",
   "icy-pub",
 ] as const;
 
-export async function GET(request: Request) {
+async function handleGET(request: Request) {
   const url = new URL(request.url);
   if (
     !verifySignedPath(
-      STREAM_PATH,
+      streamSigningKey(STREAM_PATH),
       url.searchParams.get("exp"),
       url.searchParams.get("sig"),
     )
@@ -38,11 +40,18 @@ export async function GET(request: Request) {
     });
   }
 
+  const listenerKey = streamListenerKey(clientIp(request) ?? fallbackFingerprint(request.headers), request.headers.get("user-agent"));
   const fmt = url.searchParams.get("format");
-  const burst = Number(url.searchParams.get("burst"));
-  const query = Number.isFinite(burst) && burst > 0 ? `?burst=${Math.min(burst, 25).toFixed(1)}` : "";
+  const burst = clampBurst(url.searchParams.get("burst"));
+  const query = burst ? `?burst=${burst.toFixed(1)}` : "";
   const res = await brokerStream(
-    `${fmt === "lo" ? "/stream.lo.aac" : fmt === "aac" ? "/stream.aac" : "/stream"}${query}`,
+    `${fmt === "lo" ? "/stream.lo.aac" : fmt === "hi" ? "/stream.hi.aac" : fmt === "aac" ? "/stream.aac" : "/stream"}${query}`,
+    // Přehrávače s ICY (ETS2 / YMN One CarPlay, VLC…) si řeknou o titulky skladeb.
+    // signal: odchod posluchače zavře i spojení na broadcaster (nezůstane viset).
+    // x-listener-key: anonymní otisk posluchače (jen pro počítání unikátních posluchačů za den v broadcasteru).
+    request.headers.get("icy-metadata") === "1"
+      ? { headers: { "Icy-MetaData": "1", [LISTENER_KEY_HEADER]: listenerKey }, signal: request.signal }
+      : { headers: { [LISTENER_KEY_HEADER]: listenerKey }, signal: request.signal },
   ).catch(() => null);
   if (!res || !res.ok || !res.body) {
     slot.release();
@@ -76,3 +85,6 @@ export async function GET(request: Request) {
 
   return new Response(readable, { headers });
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const GET = withStation(handleGET);

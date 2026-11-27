@@ -1,7 +1,12 @@
+import { publicError } from "@/lib/api-error";
+import { requireStudio } from "@/lib/studio-guard";
+import { appendAudit } from "@/lib/audit-log";
+import { getBestEffortIp } from "@/lib/login-rate-limit";
 import { NextResponse } from "next/server";
-import { deleteLibraryTrack, getTrack, isTrackId } from "@/lib/library";
+import { deleteLibraryTrack, getDownloadsDir, getTrack, isTrackId } from "@/lib/library";
 import { brokerFetch } from "@/lib/radio-broker";
 import { readRadioState, writePlaylistState } from "@/lib/radio-state";
+import { currentStationId, listStations, runWithStation, stationPaths, withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,10 +34,12 @@ async function detachFromRadio(uuid: string): Promise<void> {
   }
 }
 
-export async function DELETE(
-  _request: Request,
+async function handleDELETE(
+  request: Request,
   context: { params: Promise<{ uuid: string }> },
 ) {
+  const denied = await requireStudio(request);
+  if (denied) return denied;
   try {
     const { uuid } = await context.params;
     const trimmed = uuid?.trim();
@@ -45,8 +52,14 @@ export async function DELETE(
       return NextResponse.json({ error: "Skladba nenalezena." }, { status: 404 });
     }
 
-    await detachFromRadio(trimmed);
+    // Sdílená knihovna: skladbu odpojit ze všech stanic, které z téže složky hrají (fronta, stav).
+    const lib = getDownloadsDir();
+    for (const st of listStations()) {
+      if (st.id !== currentStationId() && stationPaths(st.id).libraryDir !== lib) continue;
+      await runWithStation(st.id, () => detachFromRadio(trimmed)).catch(() => {});
+    }
     await deleteLibraryTrack(trimmed);
+    void appendAudit({ action: "track-delete", detail: `${track.title ?? ""} (${trimmed})`, ip: getBestEffortIp(request) });
 
     return NextResponse.json({ ok: true });
   } catch (error) {
@@ -58,8 +71,7 @@ export async function DELETE(
       code === "EBUSY" ||
       code === "EPERM" ||
       (error instanceof Error && /EBUSY|EPERM|locked|používá/i.test(error.message));
-    const message =
-      error instanceof Error ? error.message : "Smazání selhalo.";
+    const message = publicError(error, "Smazání selhalo.", { context: "[library-delete]" });
 
     return NextResponse.json(
       {
@@ -71,3 +83,6 @@ export async function DELETE(
     );
   }
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const DELETE = withStation(handleDELETE);

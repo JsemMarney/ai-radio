@@ -1,6 +1,8 @@
 "use client";
 
 import { type FormEvent, useEffect, useState } from "react";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
+import { stationStorageKey } from "@/lib/station-client";
 import { type RecordedVoice, VoiceRecorder } from "@/components/player/VoiceRecorder";
 
 const FROM_KEY = "ai-radio-request-from";
@@ -11,7 +13,7 @@ type Reply = { id: string; reply: { from: string; text: string; at: string } };
 
 function readSent(): Sent[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(SENT_KEY) ?? "[]") as Sent[];
+    const raw = JSON.parse(localStorage.getItem(stationStorageKey(SENT_KEY)) ?? "[]") as Sent[];
     return Array.isArray(raw) ? raw.slice(0, 10) : [];
   } catch {
     return [];
@@ -30,28 +32,18 @@ export function MessagePanel() {
   const [replies, setReplies] = useState<Record<string, Reply["reply"]>>({});
 
   // Odpovědi moderátora k mým vzkazům — kontrola každých 30 s.
-  useEffect(() => {
-    let alive = true;
-    const poll = async () => {
-      const mine = readSent();
-      if (alive) setSent(mine);
-      if (!mine.length) return;
-      try {
-        const res = await fetch(`/api/messages?ids=${mine.map((m) => m.id).join(",")}`, { cache: "no-store" });
-        const data = (await res.json()) as { replies?: Reply[] };
-        if (alive) setReplies(Object.fromEntries((data.replies ?? []).map((r) => [r.id, r.reply])));
-      } catch {
-        // stanice neodpovídá — zkusí se příště
-      }
-    };
-    const t = setTimeout(() => void poll(), 0);
-    const iv = setInterval(() => void poll(), 30_000);
-    return () => {
-      alive = false;
-      clearTimeout(t);
-      clearInterval(iv);
-    };
-  }, []);
+  useVisiblePoll(async () => {
+    const mine = readSent();
+    setSent(mine);
+    if (!mine.length) return;
+    try {
+      const res = await fetch(`/api/messages?ids=${mine.map((m) => m.id).join(",")}`, { cache: "no-store" });
+      const data = (await res.json()) as { replies?: Reply[] };
+      setReplies(Object.fromEntries((data.replies ?? []).map((r) => [r.id, r.reply])));
+    } catch {
+      // stanice neodpovídá — zkusí se příště
+    }
+  }, 30_000);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -83,7 +75,7 @@ export function MessagePanel() {
             ...readSent(),
           ].slice(0, 10);
           try {
-            localStorage.setItem(SENT_KEY, JSON.stringify(next));
+            localStorage.setItem(stationStorageKey(SENT_KEY), JSON.stringify(next));
           } catch {
             // storage nedostupný
           }
@@ -116,6 +108,7 @@ export function MessagePanel() {
           onChange={(e) => setText(e.target.value.slice(0, MAX))}
           rows={4}
           placeholder="Pozdrav, dotaz nebo tip pro moderátora…"
+          aria-label="Vzkaz pro moderátora"
           className="block w-full resize-none rounded-xl border border-[var(--line-strong)] bg-[var(--bg-deep)] p-3 text-sm text-[var(--ink)] outline-none placeholder:text-[var(--ink-faint)] focus:border-[var(--accent)]"
         />
         <div className="mt-3">

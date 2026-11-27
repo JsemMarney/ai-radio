@@ -155,7 +155,7 @@ export function buildNowPlayingResponse(
   return {
     station: {
       name: station.name,
-      description: station.tagline,
+      description: station.description,
       listen_url: streamUrl,
       url: origin,
       public_player_url: `${origin}/player`,

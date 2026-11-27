@@ -1,7 +1,9 @@
 "use client";
 
 import { type FormEvent, useEffect, useState } from "react";
-import { useRadio } from "@/components/RadioProvider";
+import { stationStorageKey } from "@/lib/station-client";
+import { useRadioOptional } from "@/components/RadioProvider";
+import type { PublicQuiz } from "@/lib/radio-engine";
 import { artistGuessMatches } from "@/lib/quiz-match";
 
 export const FROM_KEY = "ai-radio-request-from";
@@ -24,6 +26,30 @@ export function write(key: string, value: string): void {
   }
 }
 
+/** Odhad, za jak dlouho tipy skončí (= konec hrající písničky); nic, když chybí začátek nebo délka. */
+function QuizCountdown() {
+  const nowPlaying = useRadioOptional()?.nowPlaying ?? null;
+  const [now, setNow] = useState<number | null>(null);
+  useEffect(() => {
+    const first = setTimeout(() => setNow(Date.now()), 0);
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(timer);
+    };
+  }, []);
+  const start = nowPlaying?.startedAt ? Date.parse(nowPlaying.startedAt) : NaN;
+  const dur = nowPlaying?.durationSec;
+  if (now === null || !Number.isFinite(start) || !dur) return null;
+  const left = Math.max(0, Math.round((start + dur * 1000 - now) / 1000));
+  if (left > dur) return null;
+  return (
+    <span aria-hidden className="tabular-nums">
+      {" "}· zbývá cca {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
+    </span>
+  );
+}
+
 /** Náhodné id zařízení — ať na jedné Wi-Fi může tipovat každý zvlášť. */
 export function clientId(): string {
   let id = read(CLIENT_KEY);
@@ -37,7 +63,7 @@ export function clientId(): string {
 /** Můj tip k danému kvízu (přežije obnovení stránky). */
 function readTip(quizId: string): string | null {
   try {
-    const raw = JSON.parse(read(TIP_KEY) ?? "null") as { id: string; tip: string } | null;
+    const raw = JSON.parse(read(stationStorageKey(TIP_KEY)) ?? "null") as { id: string; tip: string } | null;
     return raw && raw.id === quizId && typeof raw.tip === "string" ? raw.tip : null;
   } catch {
     return null;
@@ -52,8 +78,9 @@ const inputClass =
  * všude schovaný jako „????“). Jeden tip na posluchače, odpověď a kdo trefil
  * zazní hned po písničce — a ukáže se i tady.
  */
-export function QuizPanel() {
-  const { quiz } = useRadio();
+export function QuizPanel({ preview }: { preview?: PublicQuiz } = {}) {
+  const live = useRadioOptional()?.quiz ?? null;
+  const quiz = preview ?? live;
   const [name, setName] = useState("");
   const [answer, setAnswer] = useState("");
   const [tip, setTip] = useState<string | null>(null);
@@ -110,7 +137,7 @@ export function QuizPanel() {
         return;
       }
       if (name.trim()) write(FROM_KEY, name.trim());
-      write(TIP_KEY, JSON.stringify({ id: quiz.id, tip: guess }));
+      write(stationStorageKey(TIP_KEY), JSON.stringify({ id: quiz.id, tip: guess }));
       setTip(guess);
     } catch {
       setError("Tip se nepodařilo odeslat, zkus to znovu.");
@@ -128,21 +155,31 @@ export function QuizPanel() {
 
   return (
     <section
-      className="glass animate-fade-up relative overflow-hidden rounded-md border border-[var(--accent)]/40 p-4 sm:p-6"
+      className="rounded-lg border border-[var(--line)] bg-[var(--bg-panel)] p-4"
       aria-live="polite"
     >
-      <div className="flex items-center justify-between gap-3">
-        <h2 className="label text-[var(--accent-soft)]">Hudební kvíz</h2>
-        {quiz.phase === "open" ? (
-          <span className="text-xs text-[var(--ink-muted)]">
-            tipy do konce písničky
-            {quiz.answers
-              ? ` · ${quiz.answers} ${quiz.answers === 1 ? "tip" : quiz.answers <= 4 ? "tipy" : "tipů"}`
-              : ""}
-          </span>
-        ) : null}
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <h3 className="label">Hudební kvíz</h3>
+        <span
+          className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+            quiz.phase === "open"
+              ? "bg-[var(--accent)]/20 text-[var(--accent-soft)]"
+              : "bg-[var(--line)] text-[var(--ink-muted)]"
+          }`}
+        >
+          {quiz.phase === "open" ? "Otevřeno" : quiz.phase === "closed" ? "Uzavřeno" : "Vyhodnoceno"}
+        </span>
       </div>
-      <p className="mt-2 text-lg font-semibold leading-snug text-[var(--ink)] sm:text-xl">
+      {quiz.phase === "open" ? (
+        <p className="mb-1 text-xs text-[var(--ink-faint)]">
+          Tipy do konce písničky
+          <QuizCountdown />
+          {quiz.answers
+            ? ` · ${quiz.answers} ${quiz.answers === 1 ? "tip" : quiz.answers <= 4 ? "tipy" : "tipů"}`
+            : ""}
+        </p>
+      ) : null}
+      <p className="text-lg font-semibold leading-snug text-[var(--ink)]">
         {artistQuiz
           ? `Kdo zpívá písničku ${quiz.title}?`
           : `Z kterého roku je písnička ${quiz.artist}, ${quiz.title}?`}
@@ -160,9 +197,7 @@ export function QuizPanel() {
           </p>
           <p className="text-[var(--ink-muted)]">
             {result.right
-              ? result.winners.length
-                ? `Trefili: ${result.winners.join(", ")}${result.right > result.winners.length ? " a další" : ""}`
-                : `Správných tipů: ${result.right}`
+              ? `Správných tipů: ${result.right}`
               : result.closest
                 ? `Nikdo netrefil. Nejblíž: ${result.closest.name ? `${result.closest.name}, ` : ""}tip ${result.closest.year}.`
                 : result.total

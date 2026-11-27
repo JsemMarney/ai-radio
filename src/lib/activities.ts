@@ -5,8 +5,8 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { getDownloadsDir } from "@/lib/library";
-import { censor, cleanInput, containsLink } from "@/lib/profanity";
+import { getDataDir } from "@/lib/library";
+import { censor, cleanInput, containsLink, isAirSafe } from "@/lib/profanity";
 import { stationClock } from "@/lib/station-time";
 
 /** Otázky dne — bezpečné, veselé, na které se dá odpovědět jednou větou. */
@@ -45,6 +45,13 @@ const QUESTIONS = [
 
 const MAX_ANSWERS = 2000;
 const PER_NETWORK = 8;
+/** Do éteru nejvýš tolik odpovědí a každá nejvýš tolik znaků. */
+const AIR_ANSWERS = 3;
+const AIR_ANSWER_CHARS = 140;
+/** Studio: nejvýš tolik odpovědí na jednu stránku přehledu. */
+const MODERATION_MAX = 300;
+/** Neutrální jméno, když přezdívka neprošla kontrolou do éteru. */
+const NEUTRAL_NAME = "Posluchač";
 
 export type BoardRow = { name: string; points: number };
 
@@ -56,6 +63,10 @@ type DayAnswer = {
   name: string;
   text: string;
   flagged: boolean;
+  /** Vulgarita / odkaz / reklama v samotném textu (starší záznamy nemají → platí `flagged`). */
+  textFlagged?: boolean;
+  /** Přezdívka prošla kontrolou do éteru (starší záznamy nemají → dopočítá se). */
+  nameOk?: boolean;
   /** Skryto ve studiu — nepřečte se. */
   hidden?: boolean;
   at: number;
@@ -67,7 +78,20 @@ export type ActivityModeration = {
     text: string;
     askedAt: number | null;
     readAt: number | null;
-    answers: { id: string; name: string; text: string; flagged: boolean; hidden: boolean; at: number }[];
+    answers: {
+      id: string;
+      name: string;
+      text: string;
+      flagged: boolean;
+      hidden: boolean;
+      at: number;
+      /** Může se přečíst do éteru (prošla isAirSafe, není flagged ani skrytá). */
+      airOk: boolean;
+    }[];
+    /** Kolik odpovědí je celkem (stránkování přes offset/limit). */
+    total: number;
+    offset: number;
+    limit: number;
   } | null;
   board: { id: string; name: string; points: number }[];
 };
@@ -85,11 +109,21 @@ type State = {
   used: number[];
 };
 
+/** Do kolika hodin (pražský čas) se sbírají odpovědi na otázku dne; pak se čtou. RADIO_QUESTION_CLOSE_HOUR. */
+export function questionCloseHour(): number {
+  const n = Number(process.env.RADIO_QUESTION_CLOSE_HOUR);
+  return Number.isFinite(n) && n >= 12 && n <= 23 ? Math.floor(n) : 18;
+}
+
 export type PublicQuestion = {
   date: string;
   text: string;
-  /** Odpovědi se sbírají (otázka zazněla a ještě se nečetlo). */
+  /** Odpovědi se sbírají (otázka zazněla, ještě neskončil čas a nečetlo se). */
   open: boolean;
+  /** Kdy sběr končí (unix ms) — pro odpočet na webu. */
+  closesAt: number;
+  /** Čas sběru vypršel (odpovědi se přečtou ve vysílání). */
+  closed: boolean;
   read: boolean;
   answers: number;
 };
@@ -110,8 +144,43 @@ export function airSafe(text: string): string {
   return text.replace(/[[\]{}<>]/g, "").replace(/\s+/g, " ").trim();
 }
 
+/** Odpověď smí do éteru: není skrytá ani označená, prošla isAirSafe a má aspoň 2 slova. */
+function answerAirOk(a: DayAnswer): boolean {
+  if (a.hidden || (a.textFlagged ?? a.flagged)) return false;
+  // Hvězdičky z cenzury = text byl sprostý (i u starších záznamů bez textFlagged).
+  if (a.text.includes("*")) return false;
+  const text = airSafe(a.text);
+  return text.split(/\s+/).length >= 2 && isAirSafe(text);
+}
+
+/** Přezdívka smí do éteru (starší záznamy: dopočítat; cenzurovaná jména ne). */
+function nameAirOk(a: DayAnswer): boolean {
+  if (a.nameOk === false || a.name.includes("*")) return false;
+  if (a.nameOk === undefined && a.flagged) return false;
+  return isAirSafe(airSafe(a.name));
+}
+
+/** Ořez na celá slova (nejvýš `max` znaků), ať se v éteru neusekne slovo. */
+function clipWords(text: string, max: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= max) return text;
+  const cut = chars.slice(0, max).join("");
+  const sp = cut.lastIndexOf(" ");
+  return (sp > max * 0.5 ? cut.slice(0, sp) : cut).replace(/[\s,;:—–-]+$/, "") + "…";
+}
+
+/** Fisher–Yates (sort s náhodou nemíchá rovnoměrně). */
+function shuffle<T>(xs: T[]): T[] {
+  const out = [...xs];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j]!, out[i]!];
+  }
+  return out;
+}
+
 function file(): string {
-  return path.join(getDownloadsDir(), "activities.json");
+  return path.join(getDataDir(), "activities.json");
 }
 
 export class Activities {
@@ -152,11 +221,20 @@ export class Activities {
     return this.state.board;
   }
 
-  /** Bod za trefu v kvízu (jen se jménem — bez jména není koho vyhlásit). */
-  award(winners: { voter: string; name: string }[]): void {
+  /**
+   * Bod za trefu v kvízu (jen se jménem — bez jména není koho vyhlásit).
+   * Jedno volání = jedno kolo: každý hlasující nejvýš 1 bod a s `net` i nejvýš 1 bod na síť.
+   */
+  award(winners: { voter: string; name: string; net?: string | null }[]): void {
     if (!winners.length) return;
     const b = this.week();
+    const voters = new Set<string>();
+    const nets = new Set<string>();
     for (const w of winners) {
+      if (voters.has(w.voter)) continue;
+      if (w.net && nets.has(w.net)) continue;
+      voters.add(w.voter);
+      if (w.net) nets.add(w.net);
       const p = b.players[w.voter] ?? { name: w.name, points: 0, at: 0 };
       p.name = w.name;
       p.points += 1;
@@ -198,10 +276,23 @@ export class Activities {
     return q && q.date === date ? q : null;
   }
 
-  /** Dnes ještě nezazněla → můžou ji moderátoři položit (9–20 h). */
+  /** Kdy dnes sběr odpovědí končí (unix ms; z hodin a minut pražského času, přesnost na minutu). */
+  closesAtMs(): number {
+    const clk = stationClock();
+    const left = questionCloseHour() * 60 - (clk.hour * 60 + clk.minute);
+    return Date.now() + left * 60_000;
+  }
+
+  /** Čas sběru vypršel. */
+  private isClosed(): boolean {
+    const clk = stationClock();
+    return clk.hour * 60 + clk.minute >= questionCloseHour() * 60;
+  }
+
+  /** Dnes ještě nezazněla → můžou ji moderátoři položit (od 9 h, nejpozději 1,5 h před koncem sběru). */
   questionDue(): boolean {
     const clk = stationClock();
-    return clk.hour >= 9 && clk.hour < 20 && !this.today()?.askedAt;
+    return clk.hour * 60 + clk.minute >= 9 * 60 && clk.hour * 60 + clk.minute <= questionCloseHour() * 60 - 90 && !this.today()?.askedAt;
   }
 
   /** Otázka pro dnešek (vybere se jednou za den, zazní, až se vstup povede). */
@@ -234,28 +325,33 @@ export class Activities {
     }
   }
 
-  /** Odpovědi k přečtení: aspoň 40 min po otázce a aspoň 2 odpovědi. */
+  /** Odpovědi k přečtení: až po konci sběru (výchozí 18:00), nejpozději do 22 h, aspoň 1 odpověď. */
   readDue(): boolean {
     const q = this.today();
     if (!q?.askedAt || q.readAt) return false;
-    if (Date.now() - q.askedAt < 40 * 60_000) return false;
-    return q.answers.filter((a) => !a.flagged && !a.hidden).length >= 2;
+    if (!this.isClosed() || stationClock().hour >= 22) return false;
+    return q.answers.some((a) => answerAirOk(a));
   }
 
-  /** Až 3 odpovědi do éteru: bez sprostých slov, od různých lidí, spíš ty s víc slovy. */
+  /**
+   * Až 3 odpovědi do éteru: jen ty, co prošly isAirSafe a nejsou flagged ani skryté,
+   * od různých lidí, každá nejvýš 140 znaků. Přezdívka jen když prošla kontrolou, jinak „Posluchač“.
+   */
   answersToRead(): { question: string; answers: { name: string; text: string }[] } | null {
     const q = this.today();
     if (!q) return null;
-    const pool = q.answers
-      .filter((a) => !a.flagged && !a.hidden && a.text.split(/\s+/).length >= 2)
-      .sort(() => Math.random() - 0.5);
+    const pool = shuffle(q.answers.filter((a) => answerAirOk(a)));
     const seen = new Set<string>();
     const picked: { name: string; text: string }[] = [];
     for (const a of pool) {
       if (seen.has(a.voter)) continue;
       seen.add(a.voter);
-      picked.push({ name: airSafe(a.name), text: airSafe(a.text) });
-      if (picked.length === 3) break;
+      const name = airSafe(a.name);
+      picked.push({
+        name: name ? (nameAirOk(a) ? name : NEUTRAL_NAME) : "",
+        text: clipWords(airSafe(a.text), AIR_ANSWER_CHARS),
+      });
+      if (picked.length === AIR_ANSWERS) break;
     }
     return picked.length ? { question: q.text, answers: picked } : null;
   }
@@ -268,9 +364,16 @@ export class Activities {
     }
   }
 
-  moderation(): ActivityModeration {
+  /** Studio: přehled odpovědí (nejnovější první, stránkování offset/limit, nejvýš 300 naráz) a žebříček. */
+  moderation(opts: { limit?: unknown; offset?: unknown } = {}): ActivityModeration {
     const q = this.today();
     const b = this.week();
+    const num = (v: unknown, def: number) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.floor(n) : def;
+    };
+    const limit = Math.min(MODERATION_MAX, Math.max(1, num(opts.limit, MODERATION_MAX)));
+    const offset = Math.min(MAX_ANSWERS, Math.max(0, num(opts.offset, 0)));
     return {
       question: q
         ? {
@@ -279,7 +382,7 @@ export class Activities {
             readAt: q.readAt,
             answers: [...q.answers]
               .reverse()
-              .slice(0, 100)
+              .slice(offset, offset + limit)
               .map((a) => ({
                 id: a.id,
                 name: a.name,
@@ -287,7 +390,11 @@ export class Activities {
                 flagged: a.flagged,
                 hidden: !!a.hidden,
                 at: a.at,
+                airOk: answerAirOk(a),
               })),
+            total: q.answers.length,
+            offset,
+            limit,
           }
         : null,
       board: Object.entries(b.players)
@@ -306,6 +413,19 @@ export class Activities {
     return true;
   }
 
+  /** Studio: skrýt všechny označené (flagged) odpovědi dneška. Vrací počet nově skrytých. */
+  hideAllFlagged(): number {
+    let n = 0;
+    for (const a of this.today()?.answers ?? []) {
+      if (a.flagged && !a.hidden) {
+        a.hidden = true;
+        n++;
+      }
+    }
+    if (n) this.persist();
+    return n;
+  }
+
   /** Studio: vyřadit hráče z týdenního žebříčku (nevhodné jméno). */
   removePlayer(id: string): boolean {
     const b = this.week();
@@ -321,7 +441,9 @@ export class Activities {
     return {
       date: q.date,
       text: q.text,
-      open: !q.readAt,
+      open: !q.readAt && !this.isClosed(),
+      closesAt: this.closesAtMs(),
+      closed: this.isClosed(),
       read: !!q.readAt,
       answers: q.answers.length,
     };
@@ -333,6 +455,7 @@ export class Activities {
   } {
     const q = this.today();
     if (!q?.askedAt) return { ok: false, error: "Otázka dne ještě nezazněla." };
+    if (this.isClosed()) return { ok: false, error: `Odpovědi se sbíraly do ${questionCloseHour()}:00 — zítra bude nová otázka.` };
     if (q.readAt) return { ok: false, error: "Odpovědi už jsme přečetli, zítra je nová otázka." };
     const voter = typeof input.voter === "string" ? input.voter.slice(0, 80) : "";
     const net = typeof input.net === "string" ? input.net.slice(0, 80) : "";
@@ -348,13 +471,17 @@ export class Activities {
     if (containsLink(text) || containsLink(name)) return { ok: false, error: "Odkazy dávat nejdou." };
     const t = censor(text);
     const n = censor(name);
+    // Kontrola do éteru na původním (necenzurovaném) textu — hvězdičky by ji obešly.
+    const textFlagged = t.flagged || !isAirSafe(text);
     q.answers.push({
       id: randomUUID(),
       voter,
       net,
       name: n.text,
       text: t.text,
-      flagged: t.flagged || n.flagged,
+      flagged: textFlagged || n.flagged,
+      textFlagged,
+      nameOk: !n.flagged && isAirSafe(name),
       at: Date.now(),
     });
     this.persist();

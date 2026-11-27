@@ -1,15 +1,16 @@
 /**
  * Web Push bez knihovny: push bez obsahu (žádné šifrování), jen VAPID podpis.
- * Service worker si po probuzení text stáhne sám (/api/radio/status).
+ * Service worker si po probuzení text stáhne sám (/api/radio/status?station=…) — push nenese stanici,
+ * SW si stanice zařízení pamatuje a zeptá se jich (viz public/sw.js).
  *
  * Klíče VAPID se vygenerují samy při prvním použití do downloads/push.json,
  * odběry v downloads/push-subs.json. Pushe jdou jen na známé push služby
  * prohlížečů (žádné libovolné URL od posluchačů).
  */
-import { createPrivateKey, generateKeyPairSync, sign, type JsonWebKey } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { createPrivateKey, generateKeyPairSync, randomBytes, sign, type JsonWebKey } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { getDownloadsDir } from "@/lib/library";
+import { getDataDir } from "@/lib/library";
 
 const MAX_SUBS = 5000;
 const PARALLEL = 10;
@@ -33,7 +34,7 @@ export function isPushEndpoint(endpoint: unknown): endpoint is string {
   if (typeof endpoint !== "string" || endpoint.length > 1000) return false;
   try {
     const u = new URL(endpoint);
-    return u.protocol === "https:" && PUSH_HOSTS.some((re) => re.test(u.hostname));
+    return u.protocol === "https:" && !u.port && !u.username && !u.password && PUSH_HOSTS.some((re) => re.test(u.hostname));
   } catch {
     return false;
   }
@@ -42,16 +43,46 @@ export function isPushEndpoint(endpoint: unknown): endpoint is string {
 async function readJson<T>(file: string): Promise<T | null> {
   try {
     return JSON.parse(await readFile(file, "utf8")) as T;
-  } catch {
-    return null;
+  } catch (e) {
+    // Chybějící soubor = prázdný start; jiná chyba (poškozený JSON, EBUSY…) nesmí
+    // vést k přepsání odběrů/klíčů prázdnými daty → vyhodit.
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw e;
   }
 }
 
-async function writeJson(file: string, data: unknown): Promise<void> {
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  await writeFile(tmp, JSON.stringify(data));
-  await rename(tmp, file);
+/** Zápisy se řetězí (jeden po druhém) a tmp soubor je unikátní — soubor push.json nikdy nezůstane poškozený. */
+let writeChain: Promise<void> = Promise.resolve();
+
+function writeJson(file: string, data: unknown): Promise<void> {
+  const json = JSON.stringify(data);
+  const run = async () => {
+    await mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      await writeFile(tmp, json, { mode: 0o600 });
+      await rename(tmp, file);
+    } catch (err) {
+      await unlink(tmp).catch(() => {});
+      throw err;
+    }
+  };
+  const result = writeChain.then(run);
+  writeChain = result.catch(() => {});
+  return result;
+}
+
+/** VAPID „sub“ jen z konfigurace: e-mail stanice, jinak https adresa webu, jinak záložní mailto. */
+export function vapidSubject(contact: string | undefined, siteUrl: string | undefined): string {
+  const c = contact?.trim();
+  if (c) return c.startsWith("mailto:") || c.startsWith("https:") ? c : `mailto:${c}`;
+  try {
+    const u = new URL((siteUrl ?? "").trim());
+    if (u.protocol === "https:" && !/^(localhost|127\.)/.test(u.hostname)) return u.origin;
+  } catch {
+    // není platná adresa
+  }
+  return "mailto:radio@localhost";
 }
 
 export class WebPush {
@@ -60,12 +91,28 @@ export class WebPush {
   private loaded = false;
   private saving: Promise<void> = Promise.resolve();
 
-  private keyFile = () => path.join(getDownloadsDir(), "push.json");
-  private subFile = () => path.join(getDownloadsDir(), "push-subs.json");
+  private keyFile = () => path.join(getDataDir(), "push.json");
+  private subFile = () => path.join(getDataDir(), "push-subs.json");
 
-  private async load(): Promise<void> {
+  private loadPromise: Promise<void> | null = null;
+
+  /**
+   * Souběžná první volání čekají na stejné načtení — dřív druhé volání prošlo s keys = null
+   * (příznak `loaded` byl nastavený před dočtením) a spadlo na `this.keys!`.
+   */
+  private load(): Promise<void> {
+    this.loadPromise ??= this.doLoad().catch((err: unknown) => {
+      // Částečně načtený stav zahodit a příště zkusit znovu (nikdy nepokračovat s prázdnými odběry).
+      this.keys = null;
+      this.subs = [];
+      this.loadPromise = null;
+      throw err;
+    });
+    return this.loadPromise;
+  }
+
+  private async doLoad(): Promise<void> {
     if (this.loaded) return;
-    this.loaded = true;
     this.keys = await readJson<Keys>(this.keyFile());
     if (!this.keys) {
       const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
@@ -79,6 +126,8 @@ export class WebPush {
       await writeJson(this.keyFile(), this.keys);
     }
     this.subs = (await readJson<Sub[]>(this.subFile())) ?? [];
+    // Až po úspěšném načtení — chyba nesmí vést k přepisu odběrů prázdným polem.
+    this.loaded = true;
   }
 
   private persistSubs(): void {
@@ -93,16 +142,13 @@ export class WebPush {
     return this.keys!.publicKey;
   }
 
-  /** site = adresa webu (kontakt ve VAPID, když není STATION_CONTACT_EMAIL). */
-  async subscribe(endpoint: string, site?: string): Promise<{ ok: boolean; error?: string }> {
+  /** Parametr `site` se ignoruje (kontakt do VAPID jde jen z env, ne z hlaviček požadavku). */
+  async subscribe(endpoint: string, _site?: string): Promise<{ ok: boolean; error?: string }> {
     await this.load();
     if (!isPushEndpoint(endpoint)) return { ok: false, error: "Neplatný odběr." };
-    if (site && /^https:\/\/[^/]+$/.test(site) && this.keys!.site !== site) {
-      this.keys!.site = site;
-      await writeJson(this.keyFile(), this.keys);
-    }
     if (!this.subs.some((s) => s.endpoint === endpoint)) {
-      if (this.subs.length >= MAX_SUBS) this.subs.shift();
+      // Plný seznam: nové odběry odmítnout, staré nevytlačovat.
+      if (this.subs.length >= MAX_SUBS) return { ok: false, error: "Seznam odběratelů je plný." };
       this.subs.push({ endpoint, at: Date.now() });
       this.persistSubs();
     }
@@ -124,7 +170,7 @@ export class WebPush {
   private jwt(endpoint: string): string {
     const k = this.keys!;
     const contact = process.env.STATION_CONTACT_EMAIL?.trim();
-    const sub = contact ? `mailto:${contact}` : (k.site ?? "mailto:radio@localhost");
+    const sub = vapidSubject(contact, process.env.NEXT_PUBLIC_SITE_URL ?? process.env.SITE_URL);
     const header = b64url(Buffer.from(JSON.stringify({ typ: "JWT", alg: "ES256" })));
     const claims = b64url(
       Buffer.from(

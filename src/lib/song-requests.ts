@@ -1,4 +1,3 @@
-import { listTracksWithAudio } from "@/lib/library";
 import { getCatalog } from "@/lib/radio-playlist";
 import { readRadioState, writeListenerRequestQueue } from "@/lib/radio-state";
 import type { RadioNowPlaying } from "@/lib/types";
@@ -65,15 +64,15 @@ export type LibraryTrack = RadioNowPlaying & {
   requestable: boolean;
 };
 
-/** Celá knihovna pro posluchače (bez duplicitních verzí), seřazená podle interpreta. */
-export async function getLibraryList(
-  blockedUuids: string[] = [],
-): Promise<LibraryTrack[]> {
-  const blocked = new Set(blockedUuids);
-  const catalog = await getCatalog();
-  const out: LibraryTrack[] = [];
+/** Předpočítané seřazení podle instance katalogu — volání knihovny nespouští sort pokaždé. */
+const sortedLibrary = new WeakMap<object, RadioNowPlaying[]>();
+
+function sortedCatalog(catalog: Awaited<ReturnType<typeof getCatalog>>): RadioNowPlaying[] {
+  const hit = sortedLibrary.get(catalog);
+  if (hit) return hit;
+  const list: RadioNowPlaying[] = [];
   for (const t of catalog.values()) {
-    out.push({
+    list.push({
       uuid: t.uuid,
       title: t.title,
       artist: t.artist,
@@ -81,14 +80,48 @@ export async function getLibraryList(
       year: t.year,
       thumbnail: t.thumbnail,
       durationSec: t.durationSec,
-      requestable: !blocked.has(t.uuid),
     });
   }
-  return out.sort(
+  list.sort(
     (a, b) =>
       a.artist.localeCompare(b.artist, "cs", { sensitivity: "base" }) ||
       a.title.localeCompare(b.title, "cs", { sensitivity: "base" }),
   );
+  sortedLibrary.set(catalog, list);
+  return list;
+}
+
+/**
+ * Celá knihovna pro posluchače (bez duplicitních verzí), seřazená podle interpreta.
+ * hideYear / hideArtist: skladby, u kterých se rok / interpret nesmí prozradit (kvíz, hraje, další).
+ * alwaysRequestable: u těch se neprozradí ani blokace (právě hraje / jde na řadu).
+ */
+export async function getLibraryList(
+  blockedUuids: string[] = [],
+  opts: {
+    hideYear?: Iterable<string>;
+    hideArtist?: Iterable<string>;
+    hiddenLabel?: string;
+    alwaysRequestable?: Iterable<string>;
+  } = {},
+): Promise<LibraryTrack[]> {
+  const blocked = new Set(blockedUuids);
+  const hideYear = new Set(opts.hideYear ?? []);
+  const hideArtist = new Set(opts.hideArtist ?? []);
+  const always = new Set(opts.alwaysRequestable ?? []);
+  return sortedCatalog(await getCatalog()).map((t) => {
+    const item: LibraryTrack = {
+      ...t,
+      requestable: always.has(t.uuid) || !blocked.has(t.uuid),
+    };
+    if (hideYear.has(t.uuid)) item.year = null;
+    if (hideArtist.has(t.uuid)) {
+      item.artist = opts.hiddenLabel ?? "????";
+      item.thumbnail = null;
+      item.album = null;
+    }
+    return item;
+  });
 }
 
 export async function validateListenerRequest(
@@ -111,8 +144,9 @@ export async function validateListenerRequest(
     };
   }
 
-  const tracks = await listTracksWithAudio({ readyOnly: true });
-  if (!tracks.some((t) => t.uuid === trimmed)) {
+  // Katalog stanice (sdílená knihovna po žánrovém filtru) — přát si jde jen skladbu téhle stanice.
+  const catalog = await getCatalog();
+  if (!catalog.has(trimmed)) {
     return { ok: false, error: "Skladba není v knihovně nebo není ready." };
   }
 

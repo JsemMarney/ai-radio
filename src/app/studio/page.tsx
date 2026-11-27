@@ -1,11 +1,12 @@
 import type { Metadata } from "next";
-import { getStationConfig } from "@/lib/station-config";
+import { getRequestStationConfig, getStationSwitcherList } from "@/lib/station-request";
 import { StudioClient } from "./StudioClient";
 
 export const metadata: Metadata = {
   title: "Studio",
 };
 
-export default function StudioPage() {
-  return <StudioClient station={getStationConfig()} />;
+export default async function StudioPage() {
+  const [station, stations] = await Promise.all([getRequestStationConfig(), getStationSwitcherList()]);
+  return <StudioClient station={station} stations={stations} />;
 }

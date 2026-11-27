@@ -3,6 +3,7 @@ import net from "node:net";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { getStationConfig } from "@/lib/station-config";
+import { isDefaultStation } from "@/lib/stations";
 
 function envFlag(name: string, defaultOn = false): boolean {
   const raw = process.env[name]?.trim().toLowerCase();
@@ -10,8 +11,9 @@ function envFlag(name: string, defaultOn = false): boolean {
   return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
 }
 
+/** Icecast (jeden mount) má jen výchozí stanice — další stanice vysílají přímo z broadcasteru. */
 export function isIcecastEnabled(): boolean {
-  return envFlag("ICECAST_ENABLED", false);
+  return envFlag("ICECAST_ENABLED", false) && isDefaultStation();
 }
 
 export function getIcecastHost(): string {

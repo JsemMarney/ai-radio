@@ -1,12 +1,13 @@
+import { requireStudio } from "@/lib/studio-guard";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { resolveAudioPath } from "@/lib/library";
+import { withStation } from "@/lib/stations";
+import { UUID_STRICT_RE } from "@/lib/ids";
 
 export const runtime = "nodejs";
 
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function contentTypeFor(filename: string): string {
   const ext = path.extname(filename).toLowerCase();
@@ -27,14 +28,21 @@ function contentTypeFor(filename: string): string {
   }
 }
 
-export async function GET(
-  _request: Request,
+async function handleGET(
+  request: Request,
   context: { params: Promise<{ uuid: string }> },
 ) {
+  const denied = await requireStudio(request);
+  if (denied) return denied;
   const { uuid: raw } = await context.params;
-  const uuid = decodeURIComponent(raw);
+  let uuid: string;
+  try {
+    uuid = decodeURIComponent(raw);
+  } catch {
+    return new Response("Neplatné UUID.", { status: 400 });
+  }
 
-  if (!UUID_RE.test(uuid)) {
+  if (!UUID_STRICT_RE.test(uuid)) {
     return new Response("Neplatné UUID.", { status: 400 });
   }
 
@@ -56,3 +64,6 @@ export async function GET(
     },
   });
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const GET = withStation(handleGET);

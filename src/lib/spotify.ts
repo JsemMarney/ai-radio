@@ -81,10 +81,19 @@ export function parseSpotifyUrl(url: string): SpotifyUrlKind {
   return { kind: "unknown" };
 }
 
+/** Spotify nesmí zdržet požadavek posluchače / studia donekonečna. */
+const SPOTIFY_TIMEOUT_MS = 15_000;
+
+/** Token z client credentials platí ~1 h — nežádat o nový při každém hledání (rate limit). */
+let cachedToken: { key: string; token: string; expiresAt: number } | null = null;
+
 async function getClientCredentialsToken(): Promise<string | null> {
   const clientId = process.env.SPOTIFY_CLIENT_ID;
   const clientSecret = process.env.SPOTIFY_CLIENT_SECRET;
   if (!clientId || !clientSecret) return null;
+  if (cachedToken && cachedToken.key === clientId && cachedToken.expiresAt > Date.now()) {
+    return cachedToken.token;
+  }
 
   const auth = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
   const res = await fetch("https://accounts.spotify.com/api/token", {
@@ -95,6 +104,7 @@ async function getClientCredentialsToken(): Promise<string | null> {
     },
     body: "grant_type=client_credentials",
     cache: "no-store",
+    signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -102,7 +112,12 @@ async function getClientCredentialsToken(): Promise<string | null> {
     throw new Error(`Spotify auth selhala (${res.status}): ${text}`);
   }
 
-  const data = (await res.json()) as { access_token: string };
+  const data = (await res.json()) as { access_token: string; expires_in?: number };
+  const ttlSec = Number(data.expires_in);
+  if (data.access_token && Number.isFinite(ttlSec) && ttlSec > 120) {
+    // minutu rezervy, ať token nevyprší uprostřed importu
+    cachedToken = { key: clientId, token: data.access_token, expiresAt: Date.now() + (ttlSec - 60) * 1000 };
+  }
   return data.access_token;
 }
 
@@ -117,6 +132,7 @@ async function getAnonymousToken(): Promise<string | null> {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
         },
         cache: "no-store",
+        signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
       },
     );
     if (!res.ok) return null;
@@ -182,6 +198,7 @@ export async function fetchSpotifyTrackMeta(
   const res = await fetch(`https://api.spotify.com/v1/tracks/${trackId}`, {
     headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
+    signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -211,6 +228,7 @@ export async function fetchSpotifyPlaylist(
     {
       headers: { Authorization: `Bearer ${token}` },
       cache: "no-store",
+      signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
     },
   );
 
@@ -234,6 +252,7 @@ export async function fetchSpotifyPlaylist(
     const pageRes: Response = await fetch(nextUrl, {
       headers: { Authorization: `Bearer ${token}` },
       cache: "no-store",
+      signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
     });
     if (!pageRes.ok) {
       const text = await pageRes.text();
@@ -286,6 +305,7 @@ export async function fetchSpotifyAlbum(
     {
       headers: { Authorization: `Bearer ${token}` },
       cache: "no-store",
+      signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
     },
   );
 
@@ -320,6 +340,7 @@ export async function fetchSpotifyAlbum(
     const pageRes = await fetch(nextUrl, {
       headers: { Authorization: `Bearer ${token}` },
       cache: "no-store",
+      signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
     });
     if (!pageRes.ok) {
       const text = await pageRes.text();
@@ -363,17 +384,55 @@ export function searchQueryForTrack(meta: SpotifyTrackMeta): string {
   return `${meta.artist} - ${meta.title}`.trim();
 }
 
-/** Hledání skladeb na Spotify (návrhy posluchačů — co v rádiu chybí). */
+/** Spotify hledání je teď omezené (vlastní globální strop nebo 429 od Spotify). */
+export class SpotifySearchBusyError extends Error {
+  constructor(public retryAfterSec: number) {
+    super("Spotify hledání je přetížené.");
+  }
+}
+
+const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const SEARCH_CACHE_MAX = 200;
+const SEARCH_GLOBAL_PER_MIN = Number(process.env.SPOTIFY_SEARCH_PER_MIN) > 0 ? Number(process.env.SPOTIFY_SEARCH_PER_MIN) : 60;
+const searchCache = new Map<string, { at: number; tracks: SpotifyTrackMeta[] }>();
+let searchHits: number[] = [];
+let searchPausedUntil = 0;
+
+/** Hledání skladeb na Spotify (návrhy posluchačů — co v rádiu chybí). Cache 10 min, globální strop, respektuje Retry-After. */
 export async function searchSpotifyTracks(query: string, limit = 8): Promise<SpotifyTrackMeta[]> {
   const q = query.trim().slice(0, 100);
   if (q.length < 2) return [];
+  const cacheKey = `${q.toLowerCase().replace(/\s+/g, " ")}|${limit}`;
+  const now = Date.now();
+  const cached = searchCache.get(cacheKey);
+  if (cached && now - cached.at < SEARCH_CACHE_TTL_MS) return cached.tracks;
+  if (now < searchPausedUntil) throw new SpotifySearchBusyError(Math.ceil((searchPausedUntil - now) / 1000));
+  searchHits = searchHits.filter((t) => now - t < 60_000);
+  if (searchHits.length >= SEARCH_GLOBAL_PER_MIN) {
+    throw new SpotifySearchBusyError(Math.max(1, Math.ceil((60_000 - (now - searchHits[0]!)) / 1000)));
+  }
+  searchHits.push(now);
+
   const token = await getSpotifyToken();
   const params = new URLSearchParams({ q, type: "track", limit: String(Math.min(limit, 20)), market: "CZ" });
   const res = await fetch(`https://api.spotify.com/v1/search?${params}`, {
     headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
+    signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
   });
+  if (res.status === 429) {
+    const wait = Math.min(300, Math.max(1, Number(res.headers.get("retry-after")) || 30));
+    searchPausedUntil = Date.now() + wait * 1000;
+    throw new SpotifySearchBusyError(wait);
+  }
   if (!res.ok) throw new Error(`Spotify hledání selhalo (${res.status}).`);
   const data = (await res.json()) as { tracks?: { items?: SpotifyApiTrack[] } };
-  return (data.tracks?.items ?? []).filter(Boolean).map(mapTrack);
+  const tracks = (data.tracks?.items ?? []).filter(Boolean).map(mapTrack);
+  if (searchCache.size >= SEARCH_CACHE_MAX) {
+    // nejstarší záznam (Map drží pořadí vložení)
+    const oldest = searchCache.keys().next().value;
+    if (oldest !== undefined) searchCache.delete(oldest);
+  }
+  searchCache.set(cacheKey, { at: Date.now(), tracks });
+  return tracks;
 }

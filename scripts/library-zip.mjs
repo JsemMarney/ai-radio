@@ -86,7 +86,7 @@ const d = new Date();
 const two = (n) => String(n).padStart(2, "0");
 const stamp = `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}`;
 const tarBin =
-  process.platform === "win32" ? path.join(process.env.SystemRoot ?? "C:\Windows", "System32", "tar.exe") : null;
+  process.platform === "win32" ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : null;
 
 console.log("");
 for (const [i, part] of parts.entries()) {

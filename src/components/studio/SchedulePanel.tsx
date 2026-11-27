@@ -1,6 +1,7 @@
 "use client";
 
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useState } from "react";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
 import type { ScheduleAction, ScheduleEntry } from "@/lib/scheduler";
 import type { LibraryTrack } from "@/lib/types";
 
@@ -42,14 +43,7 @@ export function SchedulePanel({ library }: { library: LibraryTrack[] }) {
     }
   }, []);
 
-  useEffect(() => {
-    const first = setTimeout(() => void load(), 0);
-    const timer = setInterval(() => void load(), 60_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, [load]);
+  useVisiblePoll(load, 60_000);
 
   async function save(next: ScheduleEntry[]): Promise<boolean> {
     setError(null);

@@ -44,6 +44,8 @@ next-env.d.ts
 
 # downloaded audio
 /downloads
+# knihovny a stav dalších stanic (config/stations.json)
+/stations
 
 # icecast — vygenerovaný config s hesly (šablona: config/icecast.example.xml)
 /config/icecast.xml
@@ -58,3 +60,17 @@ next-env.d.ts
 # YouTube cookies (yt-dlp) — tajné, nikdy necommitovat
 cookies.txt
 *.cookies.txt
+
+# zálohy (scripts/backup.mjs)
+/backups
+
+/analysis-export.json
+
+# tajné / testovací soubory, které se nesmí dostat do gitu
+/chat-res.json
+/zaloha
+fivem/**/config.local.lua
+fivem/**/secrets.lua
+.studio-sessions.json
+push.json
+*.jsonl

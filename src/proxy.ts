@@ -7,66 +7,32 @@ import {
   getStudioPassword,
   getStudioPasswordProblem,
   verifySession,
+  warnStudioPasswordProblem,
 } from "@/lib/studio-auth";
+import {
+  isCrossSiteRequest,
+  isProtectedPath,
+  isStudioAreaPath,
+  isStudioIpAllowed,
+  normalizePath,
+} from "@/lib/studio-guard";
+import { LISTENER_KEY_HEADER } from "@/lib/listener-keys";
+import {
+  STATION_COOKIE,
+  STATION_HEADER,
+  isMultiStation,
+  isValidStationId,
+  resolveStationId,
+  stationCookieOptions,
+} from "@/lib/stations";
 
-const PROTECTED_PREFIXES = [
-  "/studio",
-  "/api/import",
-  "/api/library",
-  "/api/jobs",
-  "/api/audio",
-  "/api/studio/health",
-  "/api/studio/suggestions",
-  "/api/radio/skip",
-  "/api/radio/play",
-  "/api/radio/queue/remove",
-  "/api/radio/queue/next",
-  "/api/radio/queue/move",
-  "/api/radio/queue/full",
-  "/api/radio/stats",
-  "/api/radio/mic-ticket",
-  "/api/radio/requests/moderation",
-  "/api/radio/requests/decide",
-  "/api/radio/break",
-  "/api/radio/requests/voice",
-  "/api/radio/requests/play-voice",
-  "/api/radio/moderator",
-  "/api/radio/ticker",
-  "/api/radio/listener-stats",
-  "/api/radio/ai-dj",
-  "/api/radio/activities/moderation",
-  "/api/radio/schedule",
-  "/api/studio/messages",
-  "/api/radio/test-transition",
-  "/api/radio/test-midsong",
-  "/api/radio/transition-preview",
-];
+// Seznam chráněných cest (PROTECTED_PREFIXES) a jejich normalizace je v src/lib/studio-guard.ts —
+// sdílí ho proxy, route handlery (requireStudio) i scripts/test-studio-auth.ts.
 
-const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+/** Hlavičky, které smí nastavit jen náš server (web → broadcaster) — od klienta je zahodíme. */
+const INTERNAL_HEADERS = [LISTENER_KEY_HEADER, "x-nonce"];
 
-function isProtected(pathname: string): boolean {
-  if (pathname === "/studio/login") return false;
-  return PROTECTED_PREFIXES.some(
-    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
-  );
-}
-
-/**
- * CSRF: měnící požadavek musí přijít z naší stránky. Prohlížeč posílá
- * `Origin` (a `Sec-Fetch-Site`) u každého cross-site POST — ty odmítneme.
- */
-function isCrossSite(request: NextRequest): boolean {
-  if (SAFE_METHODS.has(request.method)) return false;
-  const origin = request.headers.get("origin");
-  if (origin) {
-    try {
-      return new URL(origin).host !== request.headers.get("host");
-    } catch {
-      return true;
-    }
-  }
-  return request.headers.get("sec-fetch-site") === "cross-site";
-}
+const NOINDEX = "noindex, nofollow, noarchive";
 
 function originOf(url: string): string | null {
   try {
@@ -76,7 +42,7 @@ function originOf(url: string): string | null {
   }
 }
 
-function buildCsp(nonce: string, host: string | null): string {
+function buildCsp(nonce: string, host: string | null, embeddable = false): string {
   const dev = process.env.NODE_ENV !== "production";
   const media = ["'self'", "blob:"];
   if (isIcecastEnabled()) {
@@ -103,24 +69,33 @@ function buildCsp(nonce: string, host: string | null): string {
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
-    "frame-ancestors 'none'",
+    // Lokálně smí stránku zobrazit jen naše /dev/devices (náhled na různá zařízení).
+    // Výjimka: /embed (mini přehrávač) smí být vložený kdekoli.
+    embeddable ? "frame-ancestors *" : dev ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
   ].join("; ");
 }
 
 async function authorize(request: NextRequest): Promise<NextResponse | null> {
   const { pathname } = request.nextUrl;
-  if (!isProtected(pathname)) return null;
+  const isApi = normalizePath(pathname).startsWith("/api/");
 
-  const isApi = pathname.startsWith("/api/");
+  // Volitelný IP allowlist (STUDIO_ALLOWED_IPS) — mimo něj se studio tváří, že neexistuje.
+  if (isStudioAreaPath(pathname) && !isStudioIpAllowed(request)) {
+    return isApi
+      ? NextResponse.json({ error: "Nenalezeno." }, { status: 404 })
+      : new NextResponse("Not Found", { status: 404, headers: { "Content-Type": "text/plain" } });
+  }
+
+  if (!isProtectedPath(pathname)) return null;
+
   const password = getStudioPassword();
   const problem = getStudioPasswordProblem();
+  if (problem) warnStudioPasswordProblem();
 
   if (process.env.NODE_ENV === "production" && problem) {
+    // Konkrétní důvod jen do logu serveru — ven nic o konfiguraci.
     if (isApi) {
-      return NextResponse.json(
-        { error: `Studio je zamčené: ${problem}` },
-        { status: 503 },
-      );
+      return NextResponse.json({ error: "Studio je dočasně nedostupné." }, { status: 503 });
     }
     const loginUrl = new URL("/studio/login", request.url);
     loginUrl.searchParams.set("error", "config");
@@ -149,33 +124,68 @@ export async function proxy(request: NextRequest) {
     return new NextResponse(null, { status: 404 });
   }
   const { pathname } = request.nextUrl;
-  const isApi = pathname.startsWith("/api/");
+  const normalized = normalizePath(pathname);
+  const isApi = normalized.startsWith("/api/");
+  const noindex = isApi || isStudioAreaPath(pathname) || normalized.startsWith("/dev/");
 
-  if (isApi && isCrossSite(request)) {
+  if (isApi && isCrossSiteRequest(request.method, request.headers)) {
     return NextResponse.json(
       { error: "Požadavek z cizí stránky byl zablokován." },
-      { status: 403 },
+      { status: 403, headers: { "X-Robots-Tag": NOINDEX } },
     );
   }
 
   const denied = await authorize(request);
-  if (denied) return denied;
+  if (denied) {
+    denied.headers.set("X-Robots-Tag", NOINDEX);
+    denied.headers.set("Cache-Control", "no-store");
+    return denied;
+  }
 
-  if (isApi) return NextResponse.next();
+  const requestHeaders = new Headers(request.headers);
+  for (const h of INTERNAL_HEADERS) requestHeaders.delete(h);
+
+  // Víc stanic: stanice požadavku (?station= > x-station > cookie > výchozí) jde dál v hlavičce
+  // x-station — layout a stránky ji čtou i v požadavku, který cookie teprve nastavuje.
+  const multi = isMultiStation();
+  const station = multi ? resolveStationId(request) : null;
+  if (station) requestHeaders.set(STATION_HEADER, station);
+  else requestHeaders.delete(STATION_HEADER);
+
+  if (isApi) {
+    const response = NextResponse.next({ request: { headers: requestHeaders } });
+    response.headers.set("X-Robots-Tag", NOINDEX);
+    if (multi) response.headers.append("Vary", "Cookie");
+    return response;
+  }
 
   // Stránky: CSP s nonce — Next ho sám doplní ke svým skriptům.
   const nonce = Buffer.from(crypto.randomUUID()).toString("base64");
-  const csp = buildCsp(nonce, request.headers.get("host"));
-  const requestHeaders = new Headers(request.headers);
+  const embeddable = pathname === "/embed" || pathname.startsWith("/embed/");
+  const csp = buildCsp(nonce, request.headers.get("host"), embeddable);
   requestHeaders.set("x-nonce", nonce);
   requestHeaders.set("Content-Security-Policy", csp);
   const response = NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", csp);
+  if (noindex) response.headers.set("X-Robots-Tag", NOINDEX);
+  if (multi && station) {
+    // Stránka závisí na cookie stanice → sdílené cache ji nesmí míchat.
+    response.headers.append("Vary", "Cookie");
+    // /player?station=barz → zapamatovat si stanici (přepínač, odkazy na konkrétní rádio).
+    const q = request.nextUrl.searchParams.get("station")?.trim().toLowerCase();
+    if (q && isValidStationId(q) && q === station && request.cookies.get(STATION_COOKIE)?.value !== q) {
+      response.cookies.set(STATION_COOKIE, q, stationCookieOptions());
+    }
+  }
   return response;
 }
 
 export const config = {
   matcher: [
     "/((?!_next/static|_next/image|favicon.ico|brand/|.*\\.(?:svg|png|jpg|mp3|wav)$).*)",
+    // API a studio VŽDY přes proxy — i s příponou (/api/audio/x.mp3, /studio/x.png),
+    // jinak by výjimka pro statické soubory výše obešla přihlášení i CSRF kontrolu.
+    "/api/:path*",
+    "/studio/:path*",
   ],
 };

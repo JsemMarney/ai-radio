@@ -1,74 +1,95 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ContactLine, LegalPage } from "@/components/legal/LegalPage";
-import { getStationConfig } from "@/lib/station-config";
+import { getRequestStationConfig } from "@/lib/station-request";
+import { stationShareMetadata } from "@/lib/station-metadata";
 
-export const metadata: Metadata = { title: "Terms of Use" };
+export async function generateMetadata(): Promise<Metadata> {
+  const station = await getRequestStationConfig();
+  return {
+    title: `Podmínky použití — ${station.name}`,
+    ...stationShareMetadata(station, { pathname: "/terms" }),
+  };
+}
 
-export default function TermsPage() {
-  const { name } = getStationConfig();
+export default async function TermsPage() {
+  const { name } = await getRequestStationConfig();
   return (
-    <LegalPage title="Terms of Use" updated="13 November 2026">
+    <LegalPage title="Podmínky použití" updated="20. listopadu 2026">
       <p>
-        By using {name} (the website, the player and the installable app) you agree to these terms. If you do
-        not agree, please do not use the service.
+        Používáním {name} (webu, přehrávače a instalovatelné aplikace) souhlasíte s těmito podmínkami. Pokud
+        nesouhlasíte, službu prosím nepoužívejte.
       </p>
 
-      <h2>1. The service</h2>
+      <h2>1. Provozovatel a služba</h2>
       <p>
-        {name} is a free internet radio stream for personal, non-commercial listening. We provide it “as is” and
-        “as available”: the stream may be interrupted, changed or discontinued at any time, without notice. Some
-        presenters and on-air segments are generated with the help of AI and may occasionally contain mistakes.
+        {name} je bezplatný internetový rádiový stream pro osobní nekomerční poslech. Služba je poskytována „tak, jak je“ a „jak je
+        dostupná“: vysílání se může kdykoli přerušit, změnit nebo ukončit, a to bez upozornění. Za dostupnost,
+        nepřetržitost ani kvalitu streamu neručíme.
       </p>
 
-      <h2>2. Allowed use</h2>
+      <h2>2. Umělá inteligence ve vysílání</h2>
+      <p>
+        Moderátoři jsou <strong>virtuální a jejich hlasy i texty vytváří umělá inteligence</strong>; nejde o
+        skutečné osoby. Texty se píší automaticky a mohou obsahovat chyby nebo nepřesnosti (včetně informací o
+        počasí, zprávách či hudbě). Vaše přání, vzkazy a hlasovky se k tomuto účelu předávají poskytovatelům
+        AI služeb, jak popisují <Link href="/privacy">Zásady ochrany osobních údajů</Link>.
+      </p>
+
+      <h2>3. Přípustné užití</h2>
       <ul>
-        <li>Listen in the player, the installed app or a media player for your own personal use.</li>
+        <li>Poslouchejte v přehrávači, v nainstalované aplikaci nebo v hudebním přehrávači pro vlastní potřebu.</li>
         <li>
-          Do not record, re-stream, rebroadcast, embed or redistribute the stream or its content, and do not play
-          it in public or commercial premises, without our written permission.
+          Stream ani jeho obsah bez našeho písemného souhlasu nenahrávejte, dále nevysílejte, nevkládejte ani
+          nešiřte a nepouštějte jej ve veřejných či komerčních prostorách.
         </li>
         <li>
-          Do not try to overload, scrape or disrupt the service, bypass its limits, or access the staff studio
-          without authorisation.
+          Nepokoušejte se službu přetížit, automaticky stahovat, obcházet její limity ani bez oprávnění
+          přistupovat do redakčního studia.
         </li>
+        <li>Službu mohou používat osoby starší 15 let; mladší jen se souhlasem rodiče či zákonného zástupce.</li>
       </ul>
 
-      <h2>3. Requests, suggestions and voice notes</h2>
-      <p>When you send a song request, suggestion, message or voice note, you confirm that:</p>
+      <h2>4. Přání, návrhy, vzkazy a hlasovky</h2>
+      <p>Když pošlete přání, návrh, vzkaz, odpověď do kvízu nebo hlasovku, potvrzujete, že:</p>
       <ul>
-        <li>it does not contain anything illegal, hateful, harassing, obscene or defamatory,</li>
-        <li>it does not contain other people’s personal data without their consent,</li>
-        <li>you have the right to send it, and a voice note contains your own voice.</li>
+        <li>neobsahuje nic protiprávního, nenávistného, obtěžujícího, obscénního ani pomlouvačného,</li>
+        <li>neobsahuje osobní údaje jiných osob bez jejich souhlasu,</li>
+        <li>máte právo ho poslat a hlasovka obsahuje váš vlastní hlas.</li>
       </ul>
       <p>
-        You allow us to broadcast it on {name} free of charge: read out, voiced by an AI presenter or played as
-        recorded. Sending something does not guarantee it will be played. The station team may decline, shorten
-        or remove anything at its sole discretion. Abuse may lead to blocking.
+        Odesláním nám udělujete bezplatnou nevýhradní licenci, platnou po dobu provozu stanice, k tomu, abychom
+        obsah vysílali v rádiu: přečetli ho, nechali ho namluvit AI moderátorem nebo přehráli nahraný, a
+        zpracovali ho způsobem popsaným v Zásadách ochrany osobních údajů. Odesláním nevzniká nárok na odměnu
+        ani na zařazení do vysílání. Tým stanice může obsah podle vlastního uvážení odmítnout, zkrátit, upravit
+        nebo odstranit a při zneužití zablokovat další odesílání.
       </p>
 
-      <h2>4. Music and content</h2>
+      <h2>5. Hudba a obsah třetích stran</h2>
       <p>
-        Music, artwork, names and trademarks belong to their respective owners. Song suggestions are only
-        proposals; the station decides what is added to the library.
+        Hudba, obaly, jména a ochranné známky patří jejich vlastníkům. Návrhy písniček jsou jen podněty;
+        o zařazení do knihovny rozhoduje stanice. Pokud jste nositelem práv k obsahu, který se ve vysílání
+        objevil, a nesouhlasíte s ním, napište nám (<ContactLine />) a obsah odstraníme.
       </p>
 
-      <h2>5. Liability</h2>
+      <h2>6. Odpovědnost</h2>
       <p>
-        To the extent permitted by law, we are not liable for any damage arising from the use of, or inability
-        to use, the service, or from content broadcast on it, including AI-generated segments. Nothing in these
-        terms limits rights you have as a consumer under mandatory law.
+        V rozsahu povoleném právními předpisy neneseme odpovědnost za škodu vzniklou používáním nebo
+        nemožností používat službu ani za obsah vysílaný ve službě, včetně segmentů vytvořených umělou
+        inteligencí a obsahu odeslaného posluchači. Tím nejsou dotčena vaše práva spotřebitele, která nelze
+        smluvně vyloučit.
       </p>
 
-      <h2>6. Privacy</h2>
+      <h2>7. Ochrana osobních údajů</h2>
       <p>
-        How we handle personal data is described in our <Link href="/privacy">Privacy Policy</Link>.
+        Jak nakládáme s osobními údaji, popisují <Link href="/privacy">Zásady ochrany osobních údajů</Link>.
       </p>
 
-      <h2>7. Changes and contact</h2>
+      <h2>8. Změny, rozhodné právo a kontakt</h2>
       <p>
-        We may update these terms; continued use after a change means you accept the new version. These terms
-        are governed by the laws of the Czech Republic. Questions: contact us via <ContactLine />.
+        Podmínky můžeme změnit; dalším používáním služby po změně platí nová verze. Podmínky se řídí právem
+        České republiky; spory řeší příslušné české soudy, aniž by tím byla dotčena ochrana spotřebitele.
+        Dotazy: <ContactLine />.
       </p>
     </LegalPage>
   );

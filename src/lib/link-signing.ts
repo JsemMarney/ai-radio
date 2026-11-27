@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { currentStationId, isDefaultStation } from "@/lib/stations";
 
 const STREAM_TTL_SEC = 60 * 60;
 
@@ -29,6 +30,8 @@ function signPayload(path: string, exp: number, secret: string): string {
 export function signPath(
   path: string,
   ttlSec = STREAM_TTL_SEC,
+  /** Co se podepisuje (výchozí = cesta) — u streamu jiné stanice viz streamSigningKey. */
+  signKey: string = path,
 ): { exp: number; sig: string; url: string } {
   const secret = getLinkSigningSecret();
   if (!secret) {
@@ -36,7 +39,7 @@ export function signPath(
   }
 
   const exp = Math.floor(Date.now() / 1000) + ttlSec;
-  const sig = signPayload(path, exp, secret);
+  const sig = signPayload(signKey, exp, secret);
   const qs = new URLSearchParams({ exp: String(exp), sig });
   return { exp, sig, url: `${path}?${qs.toString()}` };
 }
@@ -65,4 +68,12 @@ export function verifySignedPath(
   } catch {
     return false;
   }
+}
+
+/**
+ * Co se podepisuje u streamu: výchozí stanice beze změny (jen cesta), jiná stanice
+ * `cesta#station=<id>` — podepsaný odkaz jedné stanice neotevře stream druhé.
+ */
+export function streamSigningKey(path: string, stationId: string = currentStationId()): string {
+  return isDefaultStation(stationId) ? path : `${path}#station=${stationId}`;
 }

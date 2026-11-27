@@ -1,0 +1,28 @@
+# Výrazy, které AI moderátor nesmí říct (nesmysly, přeřeknutí, vymyšlená slova z historie vstupů).
+# Vstup s nimi se napíše znovu (v rámci dnešních 3 pokusů, žádné další AI volání).
+# Řádek = výraz (bez ohledu na velikost písmen a na [tagy]); „*“ na konci slova = libovolná koncovka.
+# „#“ = komentář. Soubor se načte znovu sám, když se změní (bez restartu).
+
+# „co vám dělá víc břízků“
+břízk*
+# „zatažená tříka“
+tříka
+# „mám v kape sluneční brýle“ (v kapse)
+v kape
+# „jednoho z obrov EDM“ (z obrů)
+obrov
+# „skákáme rovnou do osmadvacítky“ (rok 1980 → „do roku 1980“ / „do osmdesátých let“)
+osmadvacítk*
+# „až se káva sama navleče do hrnku“
+navleč* do hrnk*
+# „To by mě dneska napadlo“
+by mě dneska napadlo
+# „nebo už tě tahle tmavota zabíjí“
+tmavot*
+# „s jasným oblohou“ (s jasnou oblohou)
+jasným oblohou
+# „doufám, že se neusnu“ (usnout není zvratné: „že neusnu“)
+se neusnu
+se usnu
+se neusneš
+se neusnete

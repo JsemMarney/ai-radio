@@ -39,7 +39,11 @@ export function SuggestPanel() {
   useEffect(() => {
     const q = query.trim();
     if (q.length < 2) {
-      const clear = setTimeout(() => setResults([]), 0);
+      // I „hledám…“ — rozběhnuté hledání se zrušilo a samo by ho už nevypnulo.
+      const clear = setTimeout(() => {
+        setResults([]);
+        setSearching(false);
+      }, 0);
       return () => clearTimeout(clear);
     }
     let stop = false;
@@ -99,12 +103,12 @@ export function SuggestPanel() {
 
   return (
     <section>
-      <p className="mb-3 text-sm text-[var(--ink-muted)]">Chybí ti tu písnička? Najdi ji a moderátor ji přidá do rádia.</p>
       <input
         type="search"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         placeholder="Hledej na Spotify…"
+        aria-label="Hledat písničku na Spotify"
         className="w-full rounded-md border border-[var(--line-strong)] bg-[var(--bg-deep)] px-4 py-2.5 text-sm text-[var(--ink)] outline-none placeholder:text-[var(--ink-faint)] focus:border-[var(--accent)]"
       />
       {results.length ? (

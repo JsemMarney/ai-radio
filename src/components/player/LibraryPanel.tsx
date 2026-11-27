@@ -87,6 +87,7 @@ export function LibraryPanel({ onRequest }: { onRequest?: (track: RadioNowPlayin
             setShown(PAGE);
           }}
           placeholder="Hledej interpreta, skladbu nebo rok…"
+          aria-label="Hledat v knihovně"
           aria-describedby="library-hint"
           className="min-w-0 flex-1 rounded-full border border-[var(--line-strong)] bg-[var(--bg-deep)] px-4 py-2.5 text-sm text-[var(--ink)] outline-none placeholder:text-[var(--ink-faint)] focus:border-[var(--accent)]"
         />

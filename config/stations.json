@@ -1,0 +1,100 @@
+[
+  {
+    "id": "miss",
+    "default": true,
+    "name": "Miss Radio",
+    "tagline": "Hraje, co si přeješ",
+    "logoUrl": "/brand/logo.svg",
+    "genre": "pop / hity",
+    "colors": {
+      "accent": "#e5202e",
+      "accentSoft": "#ff7a7f",
+      "accent2": "#ffb547",
+      "bg": "#0d0b0b",
+      "bgMid": "#161212",
+      "bgPanel": "#201919",
+      "bgElevated": "#2a2121"
+    },
+    "library": "shared",
+    "libraryDir": "downloads",
+    "dataDir": "downloads",
+    "genres": {
+      "exclude": ["rap", "hip hop", "hip-hop", "hiphop", "trap", "drill", "boom bap", "grime", "český rap", "slovenský rap", "czech rap", "slovak rap"],
+      "includeUntagged": true
+    },
+    "streamPort": 8788
+  },
+  {
+    "id": "barz",
+    "name": "BARZ",
+    "tagline": "Bars. No brakes.",
+    "shortName": "BARZ",
+    "description": "BARZ — rap and hip-hop radio, non-stop. Czech and Slovak bars, fresh drops and global hip-hop, hosted by Dejv and Nika.",
+    "logoUrl": "/brand/barz/logo.svg",
+    "genre": "rap / hip-hop",
+    "colors": {
+      "accent": "#8b5cf6",
+      "accentSoft": "#c4b5fd",
+      "accent2": "#c6ff3d",
+      "bg": "#0a0a0f",
+      "bgMid": "#11111a",
+      "bgPanel": "#181824",
+      "bgElevated": "#222232"
+    },
+    "library": "shared",
+    "dataDir": "stations/barz/data",
+    "genres": {
+      "include": ["rap", "hip hop", "hip-hop", "hiphop", "trap", "drill", "boom bap", "grime", "český rap", "slovenský rap", "czech rap", "slovak rap"],
+      "includeUntagged": false
+    },
+    "streamPort": 8789,
+    "dj": {
+      "style": "Uvolněný, sebevědomý a vtipný tón jako na rapovém rádiu. Občas rapový slang (beat, flow, bars, featuring, drop, banger), ale srozumitelně a v mezích slušnosti — žádné vulgarity, nadávky, urážky ani zlehčování drog a násilí. Krátké úderné věty, žádné kázání. Mluví se česky; značka, slogan a krátké hlášky stanice (imaging) jsou anglicky.",
+      "imaging": [
+        "This is BARZ — bars, no brakes.",
+        "BARZ. Raw bars. Non-stop.",
+        "You are locked in to BARZ — hip-hop on repeat.",
+        "BARZ — turn it up.",
+        "Fresh drop on BARZ."
+      ],
+      "shows": [
+        { "name": "Morning Bars", "from": "06:00", "to": "14:00" },
+        { "name": "Afternoon Flow", "from": "14:00", "to": "22:00" },
+        { "name": "Night Cypher", "from": "22:00", "to": "02:00" }
+      ],
+      "genreRules": "Hraje se rap a hip-hop, hlavně český a slovenský (scéna, labely, featuringy, nové desky), k tomu světový hip-hop. Fakta o interpretech jen z podkladů. Pozvánky, přání a hlášky stavěj kolem rapu a hip-hopu (beat, verš, sloka, mixtape, koncert).",
+      "hosts": [
+        {
+          "name": "Dejv",
+          "voiceId": "TX3LPaxmHKxFdv7VOQHJ",
+          "gender": "m",
+          "from": "06:00",
+          "to": "14:00",
+          "bio": "Ranní hlas BARZ — fanoušek českého rapu od devadesátek, má rád poctivé beaty a dobré texty.",
+          "traits": "pohodový, vtipný, přátelský",
+          "quirks": ["Tohle je banger.", "Jedeme dál, beat nečeká."]
+        },
+        {
+          "name": "Nika",
+          "voiceId": "cgSgspJ2msm6clMCkdW9",
+          "gender": "f",
+          "from": "14:00",
+          "to": "22:00",
+          "bio": "Odpolední a večerní směna — sleduje novinky české a slovenské scény a featuringy.",
+          "traits": "energická, drzá ale milá, přímá",
+          "quirks": ["Hlasitost nahoru.", "Tohle je čerstvý."]
+        },
+        {
+          "name": "Dejv",
+          "voiceId": "TX3LPaxmHKxFdv7VOQHJ",
+          "gender": "m",
+          "from": "22:00",
+          "to": "02:00",
+          "bio": "Ranní hlas BARZ — fanoušek českého rapu od devadesátek, má rád poctivé beaty a dobré texty.",
+          "traits": "pohodový, vtipný, přátelský",
+          "quirks": ["Tohle je banger.", "Jedeme dál, beat nečeká."]
+        }
+      ]
+    }
+  }
+]

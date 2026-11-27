@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+<!-- BARZ znak: vinyl s limetkovým štítkem a „B“ (bez pozadí). -->
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8B5CF6"/><stop offset=".55" stop-color="#3A1F86"/><stop offset="1" stop-color="#0A0A0F"/></linearGradient><linearGradient id="sh" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#C4B5FD" stop-opacity=".55"/><stop offset=".5" stop-color="#C4B5FD" stop-opacity="0"/></linearGradient></defs>
+<circle cx="256" cy="256" r="214" fill="#0A0A0F"/>
+<circle cx="256" cy="256" r="186" stroke="#C4B5FD" stroke-opacity=".28" stroke-width="5"/>
+<circle cx="256" cy="256" r="160" stroke="#C4B5FD" stroke-opacity=".2" stroke-width="5"/>
+<path d="M256 256L120 120A192 192 0 0 1 256 64Z" fill="url(#sh)"/>
+<path d="M256 256L392 392A192 192 0 0 1 256 448Z" fill="url(#sh)"/>
+<circle cx="256" cy="256" r="136" fill="#C6FF3D"/>
+<path transform="translate(256 256) scale(1.18) translate(-256 -254)" fill-rule="evenodd" fill="#0A0A0F" d="M212 190H270L292 212V238L280 252L292 266V296L270 318H212Z M240 214V238H262V214Z M240 270V294H264V270Z"/>
+</svg>

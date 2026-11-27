@@ -1,0 +1,53 @@
+# Texty AI moderátorů pro scripts/test-dj-checks.ts (40 řádků).
+# Formát: TYP <TAB> metadata <TAB> text
+#   TYP: BAD = text musí být odmítnut (nebo opraven), OK = nesmí být odmítnut.
+#   metadata (oddělené „; “): next=Interpret — Název, prev=Interpret — Název, album=…, year=…, weather=…,
+#     facts=… (úvod z Wikipedie), recent=… (předchozí vstup), intro=1 (musí uvést další písničku), anniv=… (výročí v podkladech)
+#   V textu „\n“ = nový řádek (rozhovor „Jméno: replika“).
+# Zdroj: BAD a OK „historie“ = citace z historie vstupů od majitele (studio → AI DJ → Historie vstupů), u útržků jen útržek;
+#   metadata skladeb doplněná podle textu (u Zombie je album s „Remaster“ předpoklad — skutečná metadata nejsou v repu).
+#   OK „lokální“ = skutečné výstupy z downloads/ai-dj.json (memory.recent), OK „vzor“ = ručně psané texty ve stylu historie
+#   (plná historie 40 vstupů v repu není — vzory slouží k měření falešných poplachů).
+
+# ---- špatné (historie) ----
+BAD	src=historie	Středa odpoledne… většina lidi zrovna u kompu, v Autobusu nebo v kuchyni.
+BAD	src=historie	co vám dělá víc břízků
+BAD	src=historie	s jasným oblohou
+BAD	src=historie	zatažená tříka
+BAD	src=historie	skákáme rovnou do osmadvacítky
+BAD	src=historie	mám v kape sluneční brýle
+BAD	src=historie	jednoho z obrov EDM
+BAD	src=historie	doufám, že se neusnu
+BAD	src=historie; next=Calin — Luna	v Lusně od Calina
+BAD	src=historie	až se káva sama navleče do hrnku
+BAD	src=historie	To by mě dneska napadlo
+BAD	src=historie	jsi dneska v pohodě, nebo už tě tahle tmavota zabíjí
+BAD	src=historie; next=Jaegershu — How Do You Do; year=2025	The Infamous s písničkou How Do You Do z letošního roku 2025. To je americké hiphopové duo Mobb Deep, které vydalo album The Infamous… A teď to zní v novém EDM oblečení
+BAD	src=historie; next=Bob Sinclar — World, Hold On	Bob Sinclar začal naplno dělat DJe už v sedmnácti letech
+BAD	src=historie; next=David Guetta — Titanium	David Guetta začal v sedmnácti letech řádit jako rezidentní DJ v pařížském klubu Broad
+BAD	src=historie; prev=Arctic Monkeys — 505	Alex Turner se narodil v Sheffieldu, ne v Berlíně
+BAD	src=historie	Díky, že jste byly a byli s námi
+BAD	src=historie; prev=Red Hot Chili Peppers — Californication; year=1999	Californication z roku 1999 dohrály
+BAD	src=historie; next=The Cranberries — Zombie; album=Zombie (2008 Remaster); year=2008	Zombie od The Cranberries z roku 2008
+BAD	src=historie	Víš, Toncku... vlastně Toncku
+BAD	src=historie; recent=Kajoš: Děkuju, že jste byli se mnou. Já se na dnešek odpojuju. Matěji, ty tu zůstáváš, tak ať to jede.	Matěj: Děkuju, že jste byli se mnou. Já se na dnešek odpojuju. Kajoši, ty tu zůstáváš, tak ať to jede.
+BAD	src=historie; weather=Praha -2 °C, sněžení	vezměte si deštník i klobouk
+BAD	src=historie; next=t.A.T.u. — Nas Ne Dogonyat; intro=1	t.A.T.u. s písní Nas Ne Dagoniat
+# ---- dobré ----
+OK	src=historie; next=Jay-Z, Alicia Keys — Empire State Of Mind; year=2009; intro=1	[excited] No jo, tohle je náš Hit hodiny — Jay-Z s Alicí Keys s písní Empire State Of Mind z roku 2009!
+OK	src=historie	[playfully] Tak a otázka dne zní… Na co se tenhle týden nejvíc těšíte?…
+OK	src=lokální; next=Rohony, Jiří Burian — LAJNA; intro=1	Hele, čtvrteční večer je paráda. Teď tady máme Rohony a Jiřího Buriana s písní LAJNA.
+OK	src=lokální; next=Josef Laufer — Sbohem, lásko, já jedu dál; weather=Praha 6 °C, jasno; intro=1	Je půl deváté večer a teploty klesly k šesti stupňům nad nulou. Teď pouštím Josefa Laufera s písní Sbohem, lásko, já jedu dál.
+OK	src=vzor; next=Calin — Luna; intro=1	[warmly] Venku už je tma, tak něco jemného. Luna od Calina, ať se vám večer pěkně rozjede.
+OK	src=vzor; next=The Cranberries — Zombie; album=No Need to Argue; year=1994; intro=1	[calm] Album No Need to Argue má pořád sílu. The Cranberries s písní Zombie z roku 1994.
+OK	src=vzor; prev=Red Hot Chili Peppers — Californication; next=Dua Lipa — Houdini; intro=1	[cheerfully] Californication právě dohrála a já mám chuť pokračovat. Teď Dua Lipa s písní Houdini.
+OK	src=vzor; next=Coldplay — Yellow; weather=Praha -2 °C, sněžení; intro=1	[warmly] Venku sněží a jsou mínus 2 stupně, tak opatrně na cestách a teple se oblečte. A teď Coldplay s písní Yellow.
+OK	src=vzor; next=Adele — Hello; weather=Brno 8 °C, déšť; intro=1	[calm] Prší, tak si vezměte deštník. Adele s písní Hello.
+OK	src=vzor; next=Imagine Dragons — Believer; intro=1	Kajoš: [curious] Matěji, ty máš radši ráno, nebo večer?\nMatěj: [laughs] Večer, to se líp poslouchá. A teď Imagine Dragons s písní Believer.
+OK	src=vzor; next=Arctic Monkeys — Do I Wanna Know?; facts=Arctic Monkeys je anglická rocková skupina, založená v roce 2002 v Sheffieldu. Zpívá Alex Turner.; intro=1	[excited] Arctic Monkeys vznikli v roce 2002 v Sheffieldu. Tady je jejich Do I Wanna Know?
+OK	src=vzor; next=Nirvana — Smells Like Teen Spirit; year=1991; anniv=35; intro=1	[excited] Smells Like Teen Spirit letos slaví 35 let a pořád to má šťávu. Nirvana!
+OK	src=vzor; next=Kabát — Pohoda; year=2001; weather=Praha -1 °C, sněžení; intro=1	[warmly] Čtvrtek večer, venku klid a v Praze mrzne. Kabát s písní Pohoda z roku 2001!
+OK	src=vzor; next=Elán — Kaskadér; intro=1	[warmly] Lenka si přeje Kaskadér od Elánu a zdraví celou Ostravu. Tak jo, je to tady!
+OK	src=vzor; next=Avicii — Levels; intro=1	[excited] Páni, to byla jízda! Pojďme dál, Avicii s písní Levels.
+OK	src=vzor; next=Avicii — Wake Me Up; intro=1	Kajoš: [curious] Matěji, ty jsi spíš na kafe, nebo na čaj?\nMatěj: [laughs] Kafe, jasně, bez něj ráno nevstanu. A teď Avicii s písní Wake Me Up.
+OK	src=vzor; next=Norah Jones — Don't Know Why; album=Come Away with Me; year=2002; intro=1	[calm] Tak a je tu pátek večer, ideální na klidnější věc. Norah Jones s písní Don't Know Why z roku 2002.

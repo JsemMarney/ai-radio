@@ -1,8 +1,10 @@
 import { open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { ensureDownloadsDir, getDownloadsDir } from "@/lib/library";
+import { ensureDownloadsDir, getDataDir } from "@/lib/library";
 import type { ListenerRequest, RadioNowPlaying } from "@/lib/types";
+import { stationStreamPort } from "@/lib/stations";
+import { isForeignLockValid } from "@/lib/resilience";
 
 export type { RadioNowPlaying };
 
@@ -49,11 +51,11 @@ export function getMaxRecentTracks(): number {
 }
 
 function lockPath(): string {
-  return path.join(getDownloadsDir(), ".radio-broadcast.lock");
+  return path.join(getDataDir(), ".radio-broadcast.lock");
 }
 
 function statePath(): string {
-  return path.join(getDownloadsDir(), "radio-state.json");
+  return path.join(getDataDir(), "radio-state.json");
 }
 
 function lockStaleMs(): number {
@@ -67,10 +69,9 @@ function lockStaleMs(): number {
 
 type LockInfo = { pid: number; bootAt: number; at: number };
 
+/** Port broadcasteru této stanice (výchozí stanice: RADIO_STREAM_PORT jako dřív). */
 function getStreamPortFromEnv(): number {
-  const raw = process.env.RADIO_STREAM_PORT ?? "8788";
-  const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : 8788;
+  return stationStreamPort();
 }
 
 async function isBrokerResponsive(): Promise<boolean> {
@@ -164,11 +165,30 @@ async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
   }
 }
 
-async function writeState(state: PersistedRadioState): Promise<void> {
-  state.updatedAt = new Date().toISOString();
-  const job = stateWriteChain.then(() => atomicWriteJson(statePath(), state));
-  stateWriteChain = job.catch(() => {});
-  await job;
+/**
+ * Čtení + úprava + zápis v jednom kroku fronty. Dřív se četlo mimo frontu, takže dvě souběžné
+ * úpravy (např. persistRotation a updateNowPlaying) četly stejný starý stav a druhá zápisem
+ * vrátila změny té první (nowPlaying / fronta zpátky na staré hodnoty).
+ */
+function mutateState<T>(
+  fn: (existing: PersistedRadioState) => { state: PersistedRadioState; result: T },
+): Promise<T> {
+  const job = stateWriteChain.then(async () => {
+    const { state, result } = fn(await readRadioState());
+    state.updatedAt = new Date().toISOString();
+    await atomicWriteJson(statePath(), state);
+    return result;
+  });
+  stateWriteChain = job.then(
+    () => {},
+    () => {},
+  );
+  return job;
+}
+
+/** Úprava stavu bez návratové hodnoty (patch se přidá k aktuálnímu stavu z disku). */
+function patchState(patch: (existing: PersistedRadioState) => Partial<PersistedRadioState>): Promise<void> {
+  return mutateState((existing) => ({ state: { ...existing, ...patch(existing) }, result: undefined }));
 }
 
 const DEFAULT_STATE = (): PersistedRadioState => ({
@@ -243,19 +263,32 @@ export async function tryAcquireBroadcastLock(): Promise<boolean> {
   return false;
 }
 
-export async function refreshBroadcastLock(): Promise<void> {
-  if (!existsSync(lockPath())) return;
-  const info = await readLockInfo();
+/** Kolikrát po sobě refresh viděl platný cizí lock (jedno zahlédnutí = možná jen přechodný souběh). */
+let foreignLockStrikes = 0;
+
+/**
+ * Obnoví lock vysílání (volá se každých 15 s).
+ * - "ok": zapsáno (atomicky tmp+rename; zmizelý soubor se vytvoří znovu),
+ * - "foreign-suspect": lock drží jiný živý proces — tentokrát nepřepisujeme, ověří se příště,
+ * - "foreign": cizí platný lock i při druhém pokusu → volající se má ukončit (dvě vysílání naráz).
+ * Mrtvý / starý cizí zápis (proces lock převzal a hned spadl) se přepíše — vysíláme dál my.
+ */
+export async function refreshBroadcastLock(): Promise<"ok" | "foreign-suspect" | "foreign"> {
+  let info = await readLockInfo();
+  if (!info && existsSync(lockPath())) {
+    // Prázdný / rozepsaný soubor (jiný proces ho právě vytváří přes open "wx") — chvíli počkat.
+    await new Promise((r) => setTimeout(r, 250));
+    info = await readLockInfo();
+  }
   const stamp = Date.now();
-  await writeFile(
-    lockPath(),
-    JSON.stringify({
-      pid: process.pid,
-      bootAt: info?.bootAt ?? stamp,
-      at: stamp,
-    }),
-    "utf8",
-  );
+  if (info && isForeignLockValid(info, process.pid, stamp, lockStaleMs(), isPidAlive(info.pid))) {
+    foreignLockStrikes += 1;
+    return foreignLockStrikes >= 2 ? "foreign" : "foreign-suspect";
+  }
+  foreignLockStrikes = 0;
+  const bootAt = info?.pid === process.pid ? info.bootAt : stamp;
+  await atomicWriteJson(lockPath(), { pid: process.pid, bootAt, at: stamp });
+  return "ok";
 }
 
 export async function releaseBroadcastLock(): Promise<void> {
@@ -266,31 +299,30 @@ export async function releaseBroadcastLock(): Promise<void> {
 }
 
 export async function setBroadcasting(active: boolean): Promise<PersistedRadioState> {
-  const existing = await readRadioState();
-  const sessionId = active ? crypto.randomUUID() : existing.sessionId;
-  const state: PersistedRadioState = {
-    ...existing,
-    broadcasting: active,
-    broadcasterPid: active ? process.pid : null,
-    sessionId,
-  };
-  await writeState(state);
-  return state;
+  return mutateState((existing) => {
+    const sessionId = active ? crypto.randomUUID() : existing.sessionId;
+    const state: PersistedRadioState = {
+      ...existing,
+      broadcasting: active,
+      broadcasterPid: active ? process.pid : null,
+      sessionId,
+    };
+    return { state, result: state };
+  });
 }
 
 export async function adjustListenerCount(delta: number): Promise<number> {
-  const existing = await readRadioState();
-  const listenerCount = Math.max(0, (existing.listenerCount ?? 0) + delta);
-  await writeState({ ...existing, listenerCount });
-  return listenerCount;
+  return mutateState((existing) => {
+    const listenerCount = Math.max(0, (existing.listenerCount ?? 0) + delta);
+    return { state: { ...existing, listenerCount }, result: listenerCount };
+  });
 }
 
 export async function writePlaylistState(
   playlistBag: string[],
   lastPlayedUuid: string | null,
 ): Promise<void> {
-  const existing = await readRadioState();
-  await writeState({ ...existing, playlistBag, lastPlayedUuid });
+  await patchState(() => ({ playlistBag, lastPlayedUuid }));
 }
 
 /** Uloží frontu, requesty a historii rotace jedním zápisem. */
@@ -305,13 +337,11 @@ export async function writeRotationState(patch: {
   moderator?: string | null;
   tickerMessages?: string[];
 }): Promise<void> {
-  const existing = await readRadioState();
-  await writeState({ ...existing, ...patch });
+  await patchState(() => patch);
 }
 
 export async function writeListenerRequestQueue(uuids: string[]): Promise<void> {
-  const existing = await readRadioState();
-  await writeState({ ...existing, listenerRequests: uuids });
+  await patchState(() => ({ listenerRequests: uuids }));
 }
 
 export async function writeRadioState(
@@ -319,28 +349,23 @@ export async function writeRadioState(
   trackStartedAt?: string | null,
   atCrossfade = false,
 ): Promise<void> {
-  const existing = await readRadioState();
-
-  let startedAt: string | null;
-  if (!nowPlaying) {
-    startedAt = null;
-  } else if (atCrossfade) {
-    startedAt = new Date().toISOString();
-  } else if (trackStartedAt !== undefined) {
-    startedAt = trackStartedAt;
-  } else if (
-    existing.nowPlaying?.uuid === nowPlaying.uuid &&
-    existing.trackStartedAt
-  ) {
-    startedAt = existing.trackStartedAt;
-  } else {
-    startedAt = new Date().toISOString();
-  }
-
-  await writeState({
-    ...existing,
-    nowPlaying,
-    trackStartedAt: startedAt,
+  await patchState((existing) => {
+    let startedAt: string | null;
+    if (!nowPlaying) {
+      startedAt = null;
+    } else if (atCrossfade) {
+      startedAt = new Date().toISOString();
+    } else if (trackStartedAt !== undefined) {
+      startedAt = trackStartedAt;
+    } else if (
+      existing.nowPlaying?.uuid === nowPlaying.uuid &&
+      existing.trackStartedAt
+    ) {
+      startedAt = existing.trackStartedAt;
+    } else {
+      startedAt = new Date().toISOString();
+    }
+    return { nowPlaying, trackStartedAt: startedAt };
   });
 }
 
@@ -356,59 +381,50 @@ export async function updateNowPlaying(
     trackStartedAt?: string;
   },
 ): Promise<PersistedRadioState> {
-  const existing = await readRadioState();
-
-  let trackStartedAt: string | null;
-  if (!nowPlaying) {
-    trackStartedAt = null;
-  } else if (options?.trackStartedAt) {
-    trackStartedAt = options.trackStartedAt;
-  } else if (options?.atCrossfade || options?.restartTrackClock) {
-    trackStartedAt = new Date().toISOString();
-  } else if (
-    existing.nowPlaying?.uuid === nowPlaying.uuid &&
-    existing.trackStartedAt
-  ) {
-    trackStartedAt = existing.trackStartedAt;
-  } else {
-    trackStartedAt = new Date().toISOString();
-  }
-
-  let recentlyPlayed = existing.recentlyPlayed ?? [];
-  const prev = options?.addPreviousToRecent;
-  if (prev && prev.uuid !== nowPlaying?.uuid) {
-    const alreadyFirst = recentlyPlayed[0]?.uuid === prev.uuid;
-    if (!alreadyFirst) {
-      recentlyPlayed = [
-        prev,
-        ...recentlyPlayed.filter((t) => t.uuid !== prev.uuid),
-      ].slice(0, getMaxRecentTracks());
+  return mutateState((existing) => {
+    let trackStartedAt: string | null;
+    if (!nowPlaying) {
+      trackStartedAt = null;
+    } else if (options?.trackStartedAt) {
+      trackStartedAt = options.trackStartedAt;
+    } else if (options?.atCrossfade || options?.restartTrackClock) {
+      trackStartedAt = new Date().toISOString();
+    } else if (
+      existing.nowPlaying?.uuid === nowPlaying.uuid &&
+      existing.trackStartedAt
+    ) {
+      trackStartedAt = existing.trackStartedAt;
+    } else {
+      trackStartedAt = new Date().toISOString();
     }
-  }
 
-  await writeState({
-    ...existing,
-    nowPlaying,
-    trackStartedAt,
-    recentlyPlayed,
+    let recentlyPlayed = existing.recentlyPlayed ?? [];
+    const prev = options?.addPreviousToRecent;
+    if (prev && prev.uuid !== nowPlaying?.uuid) {
+      const alreadyFirst = recentlyPlayed[0]?.uuid === prev.uuid;
+      if (!alreadyFirst) {
+        recentlyPlayed = [
+          prev,
+          ...recentlyPlayed.filter((t) => t.uuid !== prev.uuid),
+        ].slice(0, getMaxRecentTracks());
+      }
+    }
+
+    const state: PersistedRadioState = {
+      ...existing,
+      nowPlaying,
+      trackStartedAt,
+      recentlyPlayed,
+    };
+    // mutateState nastaví updatedAt přímo na `state` — vrácený objekt je tentýž.
+    return { state, result: state };
   });
-
-  return {
-    ...existing,
-    nowPlaying,
-    trackStartedAt,
-    recentlyPlayed,
-    updatedAt: new Date().toISOString(),
-  };
 }
 
 export async function pushRecentlyPlayed(track: RadioNowPlaying): Promise<void> {
-  const existing = await readRadioState();
-  const recent = existing.recentlyPlayed.filter((t) => t.uuid !== track.uuid);
-  recent.unshift(track);
-
-  await writeState({
-    ...existing,
-    recentlyPlayed: recent.slice(0, getMaxRecentTracks()),
+  await patchState((existing) => {
+    const recent = existing.recentlyPlayed.filter((t) => t.uuid !== track.uuid);
+    recent.unshift(track);
+    return { recentlyPlayed: recent.slice(0, getMaxRecentTracks()) };
   });
 }

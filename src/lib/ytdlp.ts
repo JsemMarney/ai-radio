@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { probeDuration, resolveFfmpeg } from "@/lib/ffmpeg";
+import { analyzeAfterImport } from "@/lib/mix-analysis";
 import {
   renderBroadcastFile,
   type AudioTrim,
@@ -17,15 +18,47 @@ import {
   readTrackInfo,
   resolveAudioPath,
   toStudioTrack,
+  updateTrackInfo,
   writeTrackInfo,
   type LibraryTrack,
 } from "@/lib/library";
+import { autoUpdateEnabled, maybeUpdateYtDlp } from "../../deploy/pterodactyl/ytdlp-verify.js";
 import {
   searchQueryForTrack,
   type SpotifyTrackMeta,
 } from "@/lib/spotify";
+import {
+  parseYtMusicLines,
+  youtubeVideoId,
+  ytMusicBonus,
+  ytMusicEnabled,
+  ytMusicQueries,
+  ytMusicSearchUrl,
+} from "@/lib/ytmusic-search";
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * Kontrolovaná aktualizace yt-dlp (max 1× za 24 h, ověření SHA-256, timeouty, při chybě zůstává
+ * stávající binárka; RADIO_YTDLP_AUTOUPDATE=0 vypne). Běží odděleně na pozadí s odkladem — nikdy
+ * ne v cestě importu/vysílání; volání yt-dlp dál mají --no-update. Týká se jen vlastní bin/yt-dlp.
+ */
+let autoUpdateScheduled = false;
+function scheduleYtDlpAutoUpdate(resolved: string): void {
+  if (autoUpdateScheduled) return;
+  const managed = [
+    path.join(process.cwd(), "bin", "yt-dlp"),
+    path.join(process.cwd(), "bin", "yt-dlp.exe"),
+  ];
+  if (!managed.includes(resolved) || !autoUpdateEnabled()) return;
+  autoUpdateScheduled = true;
+  const timer = setTimeout(() => {
+    maybeUpdateYtDlp({ bin: resolved, log: (m) => console.log("[yt-dlp]", m) }).catch((err) =>
+      console.warn("[yt-dlp] aktualizace spadla:", err instanceof Error ? err.message : err),
+    );
+  }, 60_000);
+  timer.unref?.();
+}
 
 const YTDLP_CANDIDATES = [
   process.env.YTDLP_PATH,
@@ -59,13 +92,22 @@ function cookieArgs(): string[] {
   return existsSync(file) ? ["--cookies", file] : [];
 }
 
-type SearchSource = { prefix: string; label: string; youtube: boolean };
+type SearchSource = { prefix: string; label: string; youtube: boolean; music?: boolean };
 
-/** YouTube první; když odmítne (bot check) nebo nic nenajde, zkusí se SoundCloud. */
+/**
+ * YouTube Music (jen „Songs“ = studiové verze bez intra) první, pak běžný YouTube;
+ * když odmítne (bot check) nebo nic nenajde, zkusí se další zdroj, nakonec SoundCloud.
+ * RADIO_YTMUSIC=0 vypne YouTube Music.
+ */
 const SEARCH_SOURCES: SearchSource[] = [
+  { prefix: "ytmusic", label: "YouTube Music", youtube: true, music: true },
   { prefix: "ytsearch5", label: "YouTube", youtube: true },
   { prefix: "scsearch5", label: "SoundCloud", youtube: false },
 ];
+
+function activeSearchSources(): SearchSource[] {
+  return ytMusicEnabled() ? SEARCH_SOURCES : SEARCH_SOURCES.filter((s) => !s.music);
+}
 
 function isBotCheck(message: string): boolean {
   return /sign in to confirm|not a bot|cookies-from-browser/i.test(message);
@@ -83,6 +125,7 @@ async function resolveYtDlp(): Promise<string> {
     }
     try {
       await access(candidate, constants.X_OK);
+      scheduleYtDlpAutoUpdate(candidate);
       return candidate;
     } catch {
       // try next
@@ -243,6 +286,7 @@ const NOT_STUDIO = [
   /\bunplugged\b/,
   /\bacoustic\b|akustick/,
   /\bcover\b/,
+  /\btribute\b/,
   /\bkaraoke\b/,
   /\binstrumental\b/,
   /\b(session|sessions)\b/,
@@ -279,6 +323,8 @@ function scoreSearchHit(
   title: string,
   meta: SpotifyTrackMeta,
   uploader = "",
+  hitDuration: number | null = null,
+  ytMusicRank: number | null = null,
 ): number {
   const t = title.toLowerCase();
   // „Interpret - Topic“ = automatický kanál YouTube Music se studiovou nahrávkou.
@@ -287,6 +333,14 @@ function scoreSearchHit(
   const track = meta.title.toLowerCase();
   let score = 0;
   if (topicChannel) score += 60;
+  // Výsledek z YouTube Music „Songs“ = studiová nahrávka (flat výsledek nemá uploadera ani délku).
+  if (ytMusicRank !== null) score += ytMusicBonus(ytMusicRank);
+  // Délka do ±4 s od katalogu = skoro jistě stejná (studiová) verze, ne radio edit / extended.
+  if (meta.duration && hitDuration) {
+    const off = Math.abs(hitDuration - meta.duration);
+    if (off <= 4) score += 30;
+    else if (off > 8) score -= 40;
+  }
   // Sedí i podtitul ze Spotify („- Radio Edit“, „- From …“) → spíš ta správná verze.
   const loose = ` ${normalizeLoose(title)} `;
   const fullWords = normalizeLoose(meta.title).split(" ").filter((w) => w.length >= 2);
@@ -310,6 +364,7 @@ async function searchSource(
   meta: SpotifyTrackMeta,
   source: SearchSource,
 ): Promise<SearchHit[]> {
+  if (source.music) return searchYtMusic(ytdlp, ffmpeg, query, meta);
   const stdout = await runYtDlp(
     ytdlp,
     [
@@ -344,12 +399,60 @@ async function searchSource(
     hits.push({
       url: url.trim(),
       title: candidate.title,
-      score: scoreSearchHit(candidate.title, meta, candidate.uploader),
+      score: scoreSearchHit(candidate.title, meta, candidate.uploader, candidate.duration),
     });
   }
 
   hits.sort((a, b) => b.score - a.score);
   return hits;
+}
+
+/** YouTube Music, sekce „Songs“ (bez cookies funguje; na serveru může přijít bot-check). */
+async function searchYtMusic(
+  ytdlp: string,
+  ffmpeg: string | null,
+  query: string,
+  meta: SpotifyTrackMeta,
+): Promise<SearchHit[]> {
+  const stdout = await runYtDlp(
+    ytdlp,
+    [
+      "--flat-playlist",
+      "--no-warnings",
+      "--no-update",
+      "--playlist-end",
+      "5",
+      ...cookieArgs(),
+      "--print",
+      "%(title)s\t%(webpage_url)s",
+      ytMusicSearchUrl(query),
+    ],
+    ffmpeg,
+  );
+  const hits: SearchHit[] = [];
+  for (const hit of parseYtMusicLines(stdout)) {
+    const candidate = { title: hit.title, uploader: "", duration: null };
+    if (!matchesTrack(candidate, meta, false)) continue;
+    if (isNotStudioVersion(candidate.title, meta)) continue;
+    hits.push({
+      url: hit.url,
+      title: hit.title,
+      score: scoreSearchHit(hit.title, meta, "", null, hit.rank),
+    });
+  }
+  hits.sort((a, b) => b.score - a.score);
+  return hits;
+}
+
+/** Stažená skladba z YT Music: interpret v metadatech musí sedět (jinak cizí skladba stejného názvu). */
+function ytMusicArtistOk(info: Record<string, unknown>, meta: SpotifyTrackMeta): boolean {
+  const artist = primaryArtist(meta.artist);
+  if (!artist) return true;
+  const names = [info.artist, info.creator, info.uploader, info.channel]
+    .filter((v): v is string => typeof v === "string")
+    .join(" ");
+  if (!names.trim()) return true;
+  return ` ${normalizeForMatch(names)} ${normalizeLoose(names)} `.includes(` ${artist} `);
 }
 
 function pickDownloadedPath(info: Record<string, unknown>): string | null {
@@ -429,6 +532,7 @@ function buildDownloadArgs(
   outputTemplate: string,
   ffmpeg: string | null,
   source: string,
+  hq = false,
 ): string[] {
   const args = [
     "--no-playlist",
@@ -437,13 +541,14 @@ function buildDownloadArgs(
     "--print-json",
     "--no-simulate",
     "-f",
-    "bestaudio/best",
+    hq ? "bestaudio[acodec=opus]/bestaudio" : "bestaudio/best",
     "-o",
     outputTemplate,
     "--no-mtime",
   ];
   if (/youtube\.com|youtu\.be/i.test(source)) {
-    args.push("--extractor-args", YOUTUBE_CLIENT_ARGS, ...cookieArgs());
+    // hq: výchozí klienti yt-dlp dávají Opus (~20 kHz); android/ios/tv často jen AAC 128k (~16 kHz).
+    args.push(...(hq ? [] : ["--extractor-args", YOUTUBE_CLIENT_ARGS]), ...cookieArgs());
   }
 
   if (ffmpeg) {
@@ -460,7 +565,15 @@ async function downloadFromSource(
   outputTemplate: string,
   source: string,
 ): Promise<Record<string, unknown>> {
-  const stdout = await runYtDlp(
+  let stdout: string | null = null;
+  if (/youtube\.com|youtu\.be/i.test(source)) {
+    try {
+      stdout = await runYtDlp(ytdlp, buildDownloadArgs(outputTemplate, ffmpeg, source, true), ffmpeg);
+    } catch {
+      stdout = null; // bot-check / chybějící formát → běžná cesta níže
+    }
+  }
+  stdout ??= await runYtDlp(
     ytdlp,
     buildDownloadArgs(outputTemplate, ffmpeg, source),
     ffmpeg,
@@ -550,11 +663,13 @@ export type ImportProgressCallback = (progress: {
 export async function importSpotifyTrack(
   meta: SpotifyTrackMeta,
   onProgress?: ImportProgressCallback,
+  opts?: { uuid?: `${string}-${string}-${string}-${string}-${string}` },
 ): Promise<LibraryTrack> {
-  const existing = (await findDuplicateTrack(meta))?.track;
+  // opts.uuid = znovustažení pod stejným UUID (původní složka se předtím odsune).
+  const existing = opts?.uuid ? null : (await findDuplicateTrack(meta))?.track;
   if (existing) return existing;
 
-  const record = createTrackRecord(meta);
+  const record = createTrackRecord(meta, opts?.uuid);
   await writeTrackInfo(record);
 
   const trackDir = getTrackDir(record.uuid);
@@ -576,9 +691,11 @@ export async function importSpotifyTrack(
 
     let info: Record<string, unknown> | null = null;
 
-    sourceLoop: for (const source of SEARCH_SOURCES) {
-      // „official audio“ / „topic“ dávají smysl jen na YouTube.
-      const sourceQueries = source.youtube
+    sourceLoop: for (const source of activeSearchSources()) {
+      // „official audio“ / „topic“ dávají smysl jen na YouTube (ne na YouTube Music).
+      const sourceQueries = source.music
+        ? ytMusicQueries(meta.artist, meta.title)
+        : source.youtube
         ? queries
         : [searchQueryForTrack(meta), `${meta.title} ${primaryArtist(meta.artist)}`];
       for (const query of sourceQueries) {
@@ -600,8 +717,10 @@ export async function importSpotifyTrack(
         }
 
         for (const hit of hits) {
-          if (triedUrls.has(hit.url)) continue;
-          triedUrls.add(hit.url);
+          // Stejné video z music.youtube.com a youtube.com se nezkouší dvakrát.
+          const hitKey = youtubeVideoId(hit.url) ?? hit.url;
+          if (triedUrls.has(hitKey)) continue;
+          triedUrls.add(hitKey);
           try {
             await onProgress?.({ detail: `Stahuji (${source.label}): ${hit.title}` });
             info = await downloadFromSource(
@@ -610,6 +729,11 @@ export async function importSpotifyTrack(
               outputTemplate,
               hit.url,
             );
+            if (source.music && !ytMusicArtistOk(info, meta)) {
+              errors.push(`„${hit.title}“: jiný interpret než ${meta.artist}`);
+              info = null;
+              continue;
+            }
             const dlDuration =
               typeof info.duration === "number" ? info.duration : 0;
             if (meta.duration && dlDuration > meta.duration * 1.12) {
@@ -680,7 +804,9 @@ export async function importSpotifyTrack(
       error: null,
       updatedAt: now,
     };
-    await writeTrackInfo(ready);
+    // Sloučit s tím, co mezitím zapsal někdo jiný (např. ruční přiřazení stanic ze studia).
+    if (!(await updateTrackInfo(ready.uuid, ready))) await writeTrackInfo(ready);
+    await analyzeAfterImport(ready.uuid);
     return ready;
   } catch (error) {
     const message = shortError(error);
@@ -690,7 +816,7 @@ export async function importSpotifyTrack(
       error: message,
       updatedAt: new Date().toISOString(),
     };
-    await writeTrackInfo(failed);
+    if (!(await updateTrackInfo(failed.uuid, failed))) await writeTrackInfo(failed);
     throw new Error(
       `Metadata ze Spotify OK („${meta.title}“ — ${meta.artist}), ale stažení selhalo: ${message}`,
     );

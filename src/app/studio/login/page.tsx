@@ -25,7 +25,9 @@ export default function StudioLoginPage() {
 
       // Jen cesty v rámci webu — žádné přesměrování ven přes ?next=
       const raw = searchParams.get("next") || "/studio";
-      const next = raw.startsWith("/") && !raw.startsWith("//") ? raw : "/studio";
+      // „/\evil.com“ prohlížeč čte jako „//evil.com“ → zakázat i zpětné lomítko a řídicí znaky.
+      const next =
+        raw.startsWith("/") && !raw.startsWith("//") && !/[\\\u0000-\u001f]/.test(raw) ? raw : "/studio";
       // Plné načtení stránky: cookie s přihlášením jde určitě s požadavkem
       // (router.push + refresh se na pomalejším spojení předbíhaly a zůstalo se na loginu).
       window.location.assign(next);

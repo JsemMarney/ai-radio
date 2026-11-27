@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
-  <!-- Miss Radio: „M“, nad ním vysílací tečka a signál. -->
-  <rect width="512" height="512" rx="116" fill="#E5202E"/>
-  <g id="mark">
-    <path d="M136 384V176l120 132 120-132v208" stroke="#FFF6F2" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"/>
-    <circle cx="256" cy="150" r="34" fill="#FFB547"/>
-    <path d="M196 116a84 84 0 0 1 120 0" stroke="#FFF6F2" stroke-width="20" stroke-linecap="round" opacity="0.6"/>
-  </g>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#EE2B38"/><stop offset="1" stop-color="#B8121F"/></linearGradient></defs>
+<rect width="512" height="512" rx="116" fill="url(#bg)"/>
+<circle cx="256" cy="268" r="184" fill="#FFF5EE"/>
+<circle cx="256" cy="268" r="184" stroke="#FFB547" stroke-width="0"/>
+<path d="M150 372V172l106 118 106-118v200" stroke="#E5202E" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="256" cy="116" r="30" fill="#FFB547" stroke="#E5202E" stroke-width="14"/>
+<path d="M60 268a196 196 0 0 1 22-90" stroke="#FFB547" stroke-width="0"/>
 </svg>

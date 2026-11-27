@@ -71,14 +71,36 @@ export type PlaybackSegment = "song" | "crossfade" | "stinger" | "talk";
 export type BreakState = "none" | "armed" | "on";
 
 export type StationConfig = {
+  /** Id stanice (`miss`, `barz`…). */
+  id: string;
   name: string;
   tagline: string;
+  shortName: string;
+  description: string;
   logoUrl: string;
+  /** Nápis stanice (SVG) pro hlavičku; chybí = textový název. */
+  wordmarkUrl: string | null;
+  /** Čtvercová ikona aplikace (PNG 192 px, jinak logo). */
+  iconUrl: string;
+  genre: string;
   colorAccent: string;
   colorAccentSoft: string;
+  colorAccent2: string;
   colorBg: string;
   colorBgMid: string;
   colorBgPanel: string;
+  colorBgElevated: string;
+};
+
+/** Stanice v přepínači (veřejné údaje, bez cest a portů). */
+export type PublicStation = {
+  id: string;
+  name: string;
+  tagline: string;
+  logoUrl: string;
+  genre: string;
+  accent: string;
+  current: boolean;
 };
 
 export type LibraryTrack = {
@@ -97,6 +119,13 @@ export type LibraryTrack = {
   downloadUrl: string | null;
   audioFile?: string | null;
   status: string;
+  /** Ruční přiřazení ke stanicím (info.json); null / chybí = automaticky podle žánru. */
+  stations?: string[] | null;
+  /** Stanice, na kterých skladba skutečně hraje (ruční přiřazení nebo žánr). */
+  onStations?: string[];
+  /** Žánr, podle kterého se stanice určila, a odkud je. */
+  genreTag?: string | null;
+  genreSource?: "info" | "ai" | "artist" | "none";
 };
 
 export type ImportJob = {
@@ -178,9 +207,38 @@ export type StudioQueueItem = RadioNowPlaying & {
   aiBefore?: string;
   /** Odhad: přes začátek zazní předávka směny (např. „Zdenda → Martin“). */
   handoverBefore?: string;
+  /** Tempo (BPM) a tónina z analýzy; `tempoSure` = jisté (jinak jen odhad). */
+  bpm?: number;
+  tempoSure?: boolean;
+  key?: string;
+  /** Jak půjde přechod z předchozí skladby: na beat / s úpravou tempa / bez beatu. */
+  mixHint?: "beat" | "tempo" | "none";
+  /** Tvrdý nesoulad tónin s předchozí skladbou. */
+  keyClash?: boolean;
+  /** Proč skladba stojí na svém místě (blok, energie, tempo, interpret) — jen u rotace. */
+  pick?: QueuePickInfo;
 };
 
+/** Důvody výběru skladby do rotace (radio-playlist explainRotationPick). */
+export type QueuePickInfo = {
+  /** Energie skladby 1–5 (null = neznámá) a cíl podle denní doby. */
+  energy: number | null;
+  energyTarget: number | null;
+  bpm: number | null;
+  /** Kolik jiných skladeb hrálo od posledního výskytu interpreta (null = dlouho ne). */
+  artistGap: number | null;
+  /** Pozice v bloku podobných skladeb (pos z len) a jeho popis. */
+  block: { pos: number; len: number; label: string } | null;
+  /** Hotové krátké důvody pro výpis. */
+  reasons: string[];
+};
+
+/** Tempo a tónina právě hrající skladby (studio). */
+export type StudioNowTempo = { bpm: number; sure: boolean; key?: string };
+
 export type LibraryStatsRow = {
+  /** Hraje ji tahle stanice (sdílená knihovna)? Chybí = ano (starší broadcaster). */
+  onStation?: boolean;
   uuid: string;
   title: string;
   artist: string;
@@ -188,7 +246,49 @@ export type LibraryStatsRow = {
   plays: number;
   lastPlayedAt: string | null;
   lufs: number | null;
+  /** Tempo, jistota a tónina z analýzy (null = zatím nezjištěno). */
+  bpm?: number | null;
+  tempoSure?: boolean;
+  key?: string | null;
   broken: { reason: string; at: string } | null;
+  /** Kontrola zdraví souboru (track-health.ts); chybí = zatím nezkontrolováno / v pořádku. */
+  health?: TrackHealthSummary | null;
+};
+
+/** Ruční rozhodnutí ve studiu: „allow“ = hraje i přes vážný problém (vratné). */
+export type TrackHealthOverride = "allow";
+
+/** Druh problému nalezeného kontrolou zdraví skladby. */
+export type TrackHealthKind =
+  | "clipping"
+  | "true-peak"
+  | "mid-silence"
+  | "truncated"
+  | "too-long"
+  | "decode-errors"
+  | "unreadable"
+  | "too-quiet"
+  | "too-loud";
+
+/** mild = jen upozornění ve studiu, severe = rotace skladbu nepouští. */
+export type TrackHealthSeverity = "mild" | "severe";
+
+export type TrackHealthIssue = {
+  kind: TrackHealthKind;
+  severity: TrackHealthSeverity;
+  detail: string;
+};
+
+/** Co studio vidí o zdraví skladby. */
+export type TrackHealthSummary = {
+  issues: TrackHealthIssue[];
+  /** Nejhorší závažnost (null = bez problémů). */
+  worst: TrackHealthSeverity | null;
+  checkedAt: string;
+  /** Ve studiu ručně povoleno do rotace i přes vážný problém. */
+  override?: TrackHealthOverride | null;
+  /** Skladba je kvůli zdraví vyřazená z rotace (vážný problém bez povolení). */
+  blocked?: boolean;
 };
 
 export type DuplicateTrack = {
@@ -207,6 +307,10 @@ export type LibraryStats = {
   libraryHours: number;
   /** Stejná skladba vícekrát (jiné verze / Spotify ID) — první se hraje, další jsou navíc. */
   duplicates: DuplicateTrack[][];
+  /** Připravené skladby, které tahle stanice hraje (sdílená knihovna po žánrovém filtru). */
+  stationTracks?: number;
+  /** Připravené skladby v celé (sdílené) knihovně. */
+  sharedTracks?: number;
 };
 
 export const STREAM_URL = "/api/radio/stream";

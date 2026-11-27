@@ -1,4 +1,5 @@
 import { brokerFetch } from "@/lib/radio-broker";
+import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,9 +13,11 @@ const EMPTY_QUEUE = {
   offline: true,
 };
 
-export async function GET(request: Request) {
+async function handleGET(request: Request) {
   const url = new URL(request.url);
-  const limit = url.searchParams.get("limit") ?? "5";
+  // Jen číslo — nic dalšího se do dotazu na broker nepropašuje (?limit=5&x=…).
+  const n = Number.parseInt(url.searchParams.get("limit") ?? "5", 10);
+  const limit = Number.isFinite(n) ? Math.min(Math.max(n, 1), 100) : 5;
   const res = await brokerFetch(`/queue?limit=${limit}`);
 
   if (!res.ok) {
@@ -28,3 +31,6 @@ export async function GET(request: Request) {
     return Response.json(EMPTY_QUEUE);
   }
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const GET = withStation(handleGET);

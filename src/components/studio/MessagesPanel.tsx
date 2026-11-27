@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
 import { VoiceNoteControls } from "@/components/studio/VoiceNoteControls";
 import type { ListenerMessage } from "@/lib/messages";
 
@@ -30,14 +31,7 @@ export function MessagesPanel({ onUnread }: { onUnread?: (n: number) => void }) 
     }
   }, [onUnread]);
 
-  useEffect(() => {
-    const first = setTimeout(() => void load(), 0);
-    const timer = setInterval(() => void load(), 10_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, [load]);
+  useVisiblePoll(load, 10_000);
 
   async function act(action: "read" | "delete" | "readAll", id?: string) {
     // Hned v UI, server dorovná při dalším načtení.

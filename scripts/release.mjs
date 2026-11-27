@@ -5,7 +5,9 @@
  *
  * V ZIPu: index.js (startér), package.json (jen runtime závislosti),
  * .next (build webu), dist/broadcaster.cjs (engine rádia v jednom souboru),
- * public, šablony configu a návod. Žádné .env.local ani knihovna skladeb.
+ * public, šablony configu a návod. Výchozí = BEZ tajemství (žádné .env/.env.local, jen
+ * šablona .env.example) a bez knihovny skladeb. `--with-env` přibalí deploy/pterodactyl/.env.local
+ * (tajné údaje v ZIPu!). `--no-env` je přijatý jako no-op alias (dnes už výchozí chování).
  */
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -66,6 +68,8 @@ cpSync(path.join(ROOT, ".next"), path.join(STAGE, ".next"), {
   recursive: true,
   filter: (src) => {
     const rel = path.relative(path.join(ROOT, ".next"), src).split(path.sep);
+    // Source mapy (.map) obsahují zdrojáky — na server nepatří.
+    if (src.endsWith(".map")) return false;
     return !["cache", "dev", "trace", "trace-build", "diagnostics", "types"].includes(rel[0]);
   },
 });
@@ -74,16 +78,25 @@ mkdirSync(path.join(STAGE, "config"), { recursive: true });
 cpSync(path.join(ROOT, "config", "icecast.example.xml"), path.join(STAGE, "config", "icecast.example.xml"));
 // Český slovník pro kontrolu slov AI moderátora (GPL-2.0, viz config/dict/LICENSE-cs).
 cpSync(path.join(ROOT, "config", "dict"), path.join(STAGE, "config", "dict"), { recursive: true });
+// Zakázané výrazy AI moderátora (nesmysly z historie vstupů) — kontrola bez AI volání.
+cpSync(path.join(ROOT, "config", "dj-banned-phrases.txt"), path.join(STAGE, "config", "dj-banned-phrases.txt"));
+// Víc stanic (beta): seznam stanic jde s balíkem; knihovny a stav (stations/*/downloads, data) NE.
+if (existsSync(path.join(ROOT, "config", "stations.json"))) {
+  cpSync(path.join(ROOT, "config", "stations.json"), path.join(STAGE, "config", "stations.json"));
+}
 
 const deploy = path.join(ROOT, "deploy", "pterodactyl");
-for (const name of ["index.js", "README.md"]) {
+// station-runner.js = společná supervize stanic (index.js ji načítá vedle sebe).
+for (const name of ["index.js", "station-runner.js", "ytdlp-verify.js", "README.md"]) {
   cpSync(path.join(deploy, name), path.join(STAGE, name));
 }
-// Hotové nastavení serveru (deploy/pterodactyl/.env.local, v gitu ignorované)
-// jde do ZIPu rovnou jako .env.local; jinak jen šablona k vyplnění.
-// --no-env = aktualizace: na serveru zůstane jeho .env.local (v ZIPu jen šablona .env.example).
-const noEnv = process.argv.includes("--no-env");
-const envFile = !noEnv && existsSync(path.join(deploy, ".env.local")) ? ".env.local" : ".env.example";
+// Výchozí = jen šablona .env.example (ZIP nesmí nést tajemství); na serveru zůstává jeho .env.local.
+// --with-env = výslovně přibalit hotové nastavení (deploy/pterodactyl/.env.local, v gitu ignorované).
+// --no-env = zpětně kompatibilní no-op alias výchozího chování.
+const withEnv = process.argv.includes("--with-env") && !process.argv.includes("--no-env");
+const hasLocal = existsSync(path.join(deploy, ".env.local"));
+if (withEnv && !hasLocal) console.warn("! --with-env: deploy/pterodactyl/.env.local neexistuje, balím jen .env.example.");
+const envFile = withEnv && hasLocal ? ".env.local" : ".env.example";
 cpSync(path.join(deploy, envFile), path.join(STAGE, envFile));
 
 // 5) package.json jen s tím, co server opravdu potřebuje
@@ -98,6 +111,7 @@ const runtimePkg = {
     next: pkg.dependencies.next,
     react: pkg.dependencies.react,
     "react-dom": pkg.dependencies["react-dom"],
+    sharp: "^0.35.5", // zmenšení obálek (WebP) v /api/cover
     "ffmpeg-static": "^5.2.0",
     "ffprobe-static": "^3.1.0",
   },
@@ -110,7 +124,7 @@ const two = (n) => String(n).padStart(2, "0");
 const stamp = `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}`;
 const zipName = `miss-radio-v${pkg.version}-${stamp}.zip`;
 const zipPath = path.join(RELEASE, zipName);
-const entries = ["index.js", "package.json", "next.config.mjs", envFile, "README.md", ".next", "dist", "public", "config"];
+const entries = ["index.js", "station-runner.js", "ytdlp-verify.js", "package.json", "next.config.mjs", envFile, "README.md", ".next", "dist", "public", "config"];
 
 step(`Balím ${zipName}…`);
 const tarBin =
@@ -132,8 +146,6 @@ const mb = (statSync(zipPath).size / 1024 / 1024).toFixed(1);
 console.log(`\n✓ Hotovo: release/${zipName} (${mb} MB)`);
 console.log(
   envFile === ".env.local"
-    ? "  Obsahuje .env.local (tajné údaje!) — nahraj na Pterodactyl, rozbal, MAIN_FILE = index.js."
-    : noEnv
-      ? "  Aktualizace: nahraj a rozbal přes stávající soubory — .env.local a downloads/ na serveru zůstanou."
-      : "  Nahraj na Pterodactyl, rozbal, .env.example → .env.local, MAIN_FILE = index.js.",
+    ? "  POZOR: obsahuje .env.local (tajné údaje!) — nikam nesdílej; nahraj na Pterodactyl, rozbal, MAIN_FILE = index.js."
+    : "  Bez tajemství: nahraj a rozbal (stávající .env.local a downloads/ na serveru zůstanou); při první instalaci .env.example → .env.local a vyplň. MAIN_FILE = index.js.",
 );

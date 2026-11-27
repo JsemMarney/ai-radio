@@ -1,7 +1,9 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useState } from "react";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
 import {
   LISTENER_TABS,
   listenerTabFromPath,
@@ -16,13 +18,40 @@ import {
   VolumeControl,
 } from "@/components/player/BroadcastUi";
 import { SongRequestPanel } from "@/components/player/SongRequestPanel";
-import { SuggestPanel } from "@/components/player/SuggestPanel";
-import { QuizPanel } from "@/components/player/QuizPanel";
-import { ActivitiesPanel } from "@/components/player/ActivitiesPanel";
+// InstallPrompt zůstává v hlavním balíku: posluchač `beforeinstallprompt` musí být připojený
+// dřív, než ho prohlížeč pošle (líně načtený chunk by událost mohl propásnout).
 import { InstallPrompt } from "@/components/player/InstallPrompt";
+import { QuizNotify } from "@/components/player/QuizNotify";
 import { useRadio } from "@/components/RadioProvider";
 import { useCoverTint } from "@/components/player/useCoverTint";
-import type { StationConfig } from "@/lib/types";
+import type { PublicStation, StationConfig } from "@/lib/types";
+import { StationSwitcher } from "@/components/StationSwitcher";
+
+// Záložky mimo výchozí „Přát si“ — vlastní chunky, mimo první načtení stránky.
+const loadSuggestPanel = () => import("@/components/player/SuggestPanel");
+const loadActivitiesPanel = () => import("@/components/player/ActivitiesPanel");
+const SuggestPanel = dynamic(() => loadSuggestPanel().then((m) => m.SuggestPanel));
+const ActivitiesPanel = dynamic(() => loadActivitiesPanel().then((m) => m.ActivitiesPanel));
+
+/** Až bude prohlížeč volný, stáhnout chunky ostatních záložek — přepnutí pak nečeká na síť. */
+function usePreloadTabs(quizVisible: boolean) {
+  useEffect(() => {
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const run = () => {
+      void loadSuggestPanel().catch(() => {});
+      if (quizVisible) void loadActivitiesPanel().catch(() => {});
+    };
+    if (w.requestIdleCallback) {
+      const id = w.requestIdleCallback(run, { timeout: 5_000 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const t = setTimeout(run, 2_000);
+    return () => clearTimeout(t);
+  }, [quizVisible]);
+}
 
 function StationClock() {
   const [now, setNow] = useState<Date | null>(null);
@@ -37,7 +66,7 @@ function StationClock() {
   if (!now) return null;
   return (
     <span className="hidden tabular-nums text-[var(--ink)] sm:inline">
-      {now.toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit" })}
+      {now.toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Prague" })}
     </span>
   );
 }
@@ -63,7 +92,7 @@ function Ticker({ items }: { items: string[] }) {
     <div className="ticker flex h-7 items-center overflow-hidden bg-[var(--accent)] text-white">
       <div className="min-w-0 flex-1 overflow-hidden" aria-live="off">
         <div
-          className="ticker-track font-[family-name:var(--font-mono)] text-[11px] font-medium uppercase tracking-wider sm:text-xs"
+          className="ticker-track text-xs font-medium sm:text-[13px]"
           // Delší pás = delší doba, ať rychlost zůstane stejná.
           style={{ animationDuration: `${40 * TICKER_REPEAT}s` }}
         >
@@ -77,9 +106,12 @@ function Ticker({ items }: { items: string[] }) {
 
 export function PlayerClient({
   station,
+  stations = [],
   initialTab = "request",
 }: {
   station: StationConfig;
+  /** Stanice pro přepínač (prázdné = jen jedna, přepínač se nezobrazí). */
+  stations?: PublicStation[];
   initialTab?: ListenerTab;
 }) {
   const {
@@ -89,7 +121,6 @@ export function PlayerClient({
     listeners,
     broadcasting,
     stationOnline,
-    shareUrl,
     connection,
     error,
     toggle,
@@ -106,7 +137,9 @@ export function PlayerClient({
   // Živý moderátor má přednost; jinak AI moderátor se směnou; jinak AutoDJ.
   const moderator = micLive || moderatorOnAir ? moderatorName : aiHost;
   // Pauza na mluvené slovo — hraje jen podkres.
-  const onBreak = segment === "talk";
+  const talking = segment === "talk";
+  // Při mluvení i při jinglu (stinger) se ukazuje jméno stanice a moderátor; skladba se přepne až po dohrání jinglu.
+  const onBreak = talking || segment === "stinger";
   const [copied, setCopied] = useState(false);
 
   const onAir = broadcasting && stationOnline;
@@ -116,7 +149,7 @@ export function PlayerClient({
   useEffect(() => {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
     const abs = (src: string) => new URL(src, window.location.href).href;
-    const cover = !onBreak && nowPlaying?.thumbnail ? abs(nowPlaying.thumbnail) : abs("/brand/logo.svg");
+    const cover = !onBreak && nowPlaying?.thumbnail ? abs(nowPlaying.thumbnail) : abs(station.logoUrl);
     navigator.mediaSession.metadata = new MediaMetadata({
       // Auto (CarPlay, Škoda…) i zamčená obrazovka: název = písnička, interpret = autor, album = rádio + moderátor.
       title: onBreak || !nowPlaying ? station.name : nowPlaying.title,
@@ -127,7 +160,7 @@ export function PlayerClient({
         { src: cover, sizes: "256x256" },
       ],
     });
-  }, [nowPlaying, onBreak, moderator, station.name, station.tagline]);
+  }, [nowPlaying, onBreak, moderator, station.name, station.tagline, station.logoUrl]);
 
   useEffect(() => {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
@@ -173,8 +206,30 @@ export function PlayerClient({
   })();
 
   async function copyShareUrl() {
+    // Odkaz na tuto stanici: výchozí = čistý /player, ostatní /player?station=<id>.
+    const param = document.documentElement.dataset.stationParam;
+    const url = `${window.location.origin}/player${param ? `?station=${encodeURIComponent(param)}` : ""}`;
+    // Mobil (a prohlížeče s Web Share): nativní sdílení; zrušení uživatelem nekopíruje.
+    // Na počítači (myš) zůstává kopírování odkazu jako dřív.
+    if (typeof navigator.share === "function" && window.matchMedia("(pointer: coarse)").matches) {
+      const track = !onBreak && nowPlaying ? nowPlaying : null;
+      const data = {
+        title: track ? `${track.artist} — ${track.title}` : station.name,
+        text: track ? `Právě hraje na ${station.name}: ${track.artist} — ${track.title}` : `${station.name} · ${station.tagline}`,
+        url,
+      };
+      try {
+        if (typeof navigator.canShare !== "function" || navigator.canShare(data)) {
+          await navigator.share(data);
+          return;
+        }
+      } catch (e) {
+        if (e instanceof DOMException && e.name === "AbortError") return;
+        // sdílení selhalo — spadne na kopírování
+      }
+    }
     try {
-      await navigator.clipboard.writeText(shareUrl || window.location.href);
+      await navigator.clipboard.writeText(url);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
@@ -185,7 +240,7 @@ export function PlayerClient({
   const tickerItems = [
     ...tickerMessages,
     micLive ? `Ve studiu mluví ${moderator ?? "moderátor"}` : moderator ? `Moderuje ${moderator}` : null,
-    onBreak ? "Krátká přestávka — za chvíli zase hudba" : null,
+    talking ? "Krátká přestávka — za chvíli zase hudba" : null,
     nowPlaying ? `Právě hraje: ${nowPlaying.artist} — ${nowPlaying.title}` : null,
     `${station.name} · ${station.tagline}`,
     "Přej si písničku — dole na stránce",
@@ -196,12 +251,13 @@ export function PlayerClient({
       className="ambient flex min-h-screen flex-col pt-[env(safe-area-inset-top)]"
       style={{ "--tint": tint } as CSSProperties}
     >
-      <InstallPrompt name={station.name} />
+      <InstallPrompt name={station.name} icon={station.iconUrl} />
       <Ticker items={tickerItems} />
       <header className="sticky top-0 z-20 border-b border-[var(--line)] bg-[var(--bg-deep)]">
         <div className="mx-auto flex h-14 w-full max-w-6xl items-center justify-between gap-3 px-3 sm:h-16 sm:px-6">
           <StationHeader config={station} compact />
-          <div className="flex shrink-0 items-center gap-4 font-[family-name:var(--font-mono)] text-xs text-[var(--ink-muted)]">
+          <div className="flex shrink-0 items-center gap-4 font-[family-name:var(--font-data)] text-xs tabular-nums text-[var(--ink-muted)]">
+            <StationSwitcher stations={stations} />
             <StationClock />
             <span className="flex items-center gap-2" title={onAir ? "Vysíláme živě" : "Stanice teď nevysílá"}>
               {onAir ? (
@@ -221,8 +277,10 @@ export function PlayerClient({
       <main className="relative z-10 mx-auto w-full max-w-6xl flex-1 space-y-4 px-3 py-4 sm:space-y-6 sm:px-6 sm:py-8">
         <section className="animate-fade-up">
           <NowPlaying
+            logoUrl={station.logoUrl}
             track={onBreak ? null : nowPlaying}
-            placeholder={onBreak ? "Mluvené slovo" : placeholder}
+            placeholder={onBreak ? station.name : placeholder}
+            subtitle={onBreak ? moderator : null}
             aside={
               stationOnline ? (
                 micLive ? (
@@ -242,8 +300,8 @@ export function PlayerClient({
           >
             <div className="flex flex-wrap items-center gap-x-4 gap-y-3 sm:gap-x-6">
               <ListenButton playing={playing} busy={playing && tuning} onToggle={toggle} />
-              {/* Mobil a tablet (dotyk) mají hlasitost na tlačítkách — slider jen s myší. */}
-              <div className="[@media(pointer:coarse)]:hidden">
+              {/* Mobil a tablet mají hlasitost na tlačítkách — slider jen na počítači (široké okno a myš). */}
+              <div className="hidden xl:block [@media(pointer:coarse)]:hidden">
                 <VolumeControl
                   volume={volume}
                   onChange={setVolume}
@@ -270,15 +328,13 @@ export function PlayerClient({
           </NowPlaying>
         </section>
 
-        {/* Kvíz se odemkne, když ho moderátor vyhlásí; po odpovědi zase zmizí. */}
-        <QuizPanel />
-
-        {/* Nahoře co hrálo, pod tím přání. Na počítači vedle sebe (přání natáhne výšku podle „Hrálo“). */}
-        <div className="animate-fade-up grid items-start gap-4 sm:gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] lg:items-stretch">
-          <Card>
+        {/* Na mobilu nahoře to, co posluchač dělá hned (přání, návrhy), pod tím co hrálo.
+            Na počítači vedle sebe: vlevo „Hrálo“, vpravo přání (natáhne výšku podle „Hrálo“). */}
+        <div className="animate-fade-up grid items-start gap-4 sm:gap-6 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] md:items-stretch">
+          <Card className="order-2 md:order-1">
             <RecentlyPlayed tracks={history} />
           </Card>
-          <Card fill>
+          <Card fill className="order-1 md:order-2">
             <ListenerTabs initialTab={initialTab} />
           </Card>
         </div>
@@ -286,15 +342,23 @@ export function PlayerClient({
 
       <footer className="relative z-10 border-t border-[var(--line)] pb-[env(safe-area-inset-bottom)]">
         <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-x-6 gap-y-3 px-4 py-5 text-xs text-[var(--ink-muted)] sm:px-6">
-          <span>
-            {station.name} · {station.tagline}
+          <span className="flex items-center gap-2.5">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={station.logoUrl} alt="" width={24} height={24} className="h-6 w-6 shrink-0 rounded-[5px]" />
+            <span>
+              <span className="font-semibold text-[var(--ink)]">{station.name}</span> · {station.tagline}
+            </span>
           </span>
+          {/* Nenápadné zapnutí push „kvíz začal“ — stále dostupné, nezávislé na záložce kvízu. */}
+          <div className="order-last basis-full text-xs">
+            <QuizNotify />
+          </div>
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
             <Link href="/privacy" className="transition-colors hover:text-[var(--ink)]">
-              Privacy
+              Soukromí
             </Link>
             <Link href="/terms" className="transition-colors hover:text-[var(--ink)]">
-              Terms
+              Podmínky
             </Link>
             <button
               type="button"
@@ -304,7 +368,8 @@ export function PlayerClient({
               {copied ? "Odkaz zkopírován" : "Sdílet odkaz"}
             </button>
             {/* V aplikaci na ploše posluchač studio nepotřebuje. */}
-            <Link href="/studio" className="transition-colors hover:text-[var(--ink)] [@media(display-mode:standalone)]:hidden">
+            {/* Bez prefetch — posluchač studio skoro nikdy neotevře, ať mobil nestahuje zbytečně. */}
+            <Link href="/studio" prefetch={false} className="transition-colors hover:text-[var(--ink)] [@media(display-mode:standalone)]:hidden">
               Studio
             </Link>
           </div>
@@ -327,7 +392,7 @@ function RecentlyPlayed({ tracks }: { tracks: Parameters<typeof ProgramLog>[0]["
   return (
     <>
       <h2 className="label mb-3">Hrálo</h2>
-      <div className="lg:hidden">
+      <div className="md:hidden">
         <ProgramLog tracks={tracks.slice(0, 4)} />
         {tracks.length > 4 ? (
           <>
@@ -347,7 +412,7 @@ function RecentlyPlayed({ tracks }: { tracks: Parameters<typeof ProgramLog>[0]["
               type="button"
               onClick={() => setMore(!more)}
               aria-expanded={more}
-              className="mt-1 flex w-full items-center justify-center gap-2 border-t border-[var(--line)] pt-3 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
+              className="mt-1 flex w-full items-center justify-center gap-2 border-t border-[var(--line)] pt-3 text-xs font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
             >
               {more ? "Zobrazit méně" : "Zobrazit víc"}
               <svg
@@ -366,7 +431,7 @@ function RecentlyPlayed({ tracks }: { tracks: Parameters<typeof ProgramLog>[0]["
           </>
         ) : null}
       </div>
-      <div className="hidden lg:block">
+      <div className="hidden md:block">
         <ProgramLog tracks={tracks.slice(0, 8)} />
       </div>
     </>
@@ -375,7 +440,34 @@ function RecentlyPlayed({ tracks }: { tracks: Parameters<typeof ProgramLog>[0]["
 
 /** Všechno, co posluchač může poslat do studia — v jedné kartě se záložkami (každá má adresu). */
 function ListenerTabs({ initialTab }: { initialTab: ListenerTab }) {
-  const [tab, setTabState] = useState<ListenerTab>(initialTab);
+  const { quiz } = useRadio();
+  // Záložka „Kvíz a otázka dne“ je vidět jen ve chvíli, kdy je co dělat: běží kvíz, nebo je dnešní
+  // otázka dne vyhlášená a ještě nepřečtená,. Jinak by posluchače zbytečně lákala do prázdna.
+  const [dayQuestionOpen, setDayQuestionOpen] = useState(false);
+  useVisiblePoll(
+    async () => {
+      try {
+        const res = await fetch("/api/radio/activities", { cache: "no-store" });
+        const data = (await res.json()) as {
+          question?: { read?: boolean } | null;
+        };
+        setDayQuestionOpen(Boolean(data.question && !data.question.read));
+      } catch {
+        // offline — nic se nemění
+      }
+    },
+    60_000,
+    { resetKey: quiz?.id },
+  );
+  const quizVisible = Boolean(quiz) || dayQuestionOpen;
+  const tabs = LISTENER_TABS.filter((t) => t.tab !== "quiz" || quizVisible);
+  const [tabRaw, setTabState] = useState<ListenerTab>(initialTab);
+  // Záložka zmizela (otázka přečtena) a posluchač na ní stál → zpátky na přání.
+  const tab: ListenerTab = tabs.some((t) => t.tab === tabRaw) ? tabRaw : "request";
+  // Panel „Navrhnout“ se připojí až při první návštěvě záložky (pak už zůstane připojený).
+  const [suggestOpened, setSuggestOpened] = useState(initialTab === "suggest");
+  if (tab === "suggest" && !suggestOpened) setSuggestOpened(true);
+  usePreloadTabs(quizVisible);
   const setTab = useCallback((next: ListenerTab) => {
     setTabState(next);
     const path = playerPath(next);
@@ -387,10 +479,10 @@ function ListenerTabs({ initialTab }: { initialTab: ListenerTab }) {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
   return (
-    <section className="flex min-h-0 flex-col lg:h-full">
+    <section className="flex min-h-0 flex-col md:h-full">
       <div
         className="relative mb-5 grid shrink-0 border-b border-[var(--line)]"
-        style={{ gridTemplateColumns: `repeat(${LISTENER_TABS.length}, minmax(0, 1fr))` }}
+        style={{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }}
         role="tablist"
       >
         {/* Podtržení plynule přejede pod vybranou záložku. */}
@@ -398,11 +490,11 @@ function ListenerTabs({ initialTab }: { initialTab: ListenerTab }) {
           aria-hidden
           className="pointer-events-none absolute -bottom-px left-0 h-0.5 bg-[var(--accent)] transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
           style={{
-            width: `${100 / LISTENER_TABS.length}%`,
-            transform: `translateX(${Math.max(0, LISTENER_TABS.findIndex((t) => t.tab === tab)) * 100}%)`,
+            width: `${100 / tabs.length}%`,
+            transform: `translateX(${Math.max(0, tabs.findIndex((t) => t.tab === tab)) * 100}%)`,
           }}
         />
-        {LISTENER_TABS.map(({ tab: value, label, short }) => (
+        {tabs.map(({ tab: value, label, short }) => (
           <a
             key={value}
             href={playerPath(value)}
@@ -413,7 +505,7 @@ function ListenerTabs({ initialTab }: { initialTab: ListenerTab }) {
               e.preventDefault();
               setTab(value);
             }}
-            className={`whitespace-nowrap px-1 pb-3 pt-1 text-center text-sm font-bold uppercase tracking-wide transition-colors duration-300 ${
+            className={`whitespace-nowrap px-1 pb-3 pt-1 text-center text-sm font-medium transition-colors duration-300 ${
               tab === value ? "text-[var(--ink)]" : "text-[var(--ink-muted)] hover:text-[var(--ink)]"
             }`}
           >
@@ -427,28 +519,43 @@ function ListenerTabs({ initialTab }: { initialTab: ListenerTab }) {
         <SongRequestPanel />
       </div>
       <div hidden={tab !== "suggest"}>
-        <SuggestPanel />
+        {suggestOpened ? <SuggestPanel /> : null}
       </div>
-      <div hidden={tab !== "quiz"}>
-        <ActivitiesPanel />
-      </div>
+      {quizVisible ? (
+        <div hidden={tab !== "quiz"}>
+          <ActivitiesPanel />
+        </div>
+      ) : null}
     </section>
   );
 }
 
-function Card({ children, fill = false }: { children: ReactNode; fill?: boolean }) {
-  if (!fill) return <div className="glass min-w-0 rounded-md p-4 sm:p-6">{children}</div>;
+function Card({
+  children,
+  fill = false,
+  className = "",
+}: {
+  children: ReactNode;
+  fill?: boolean;
+  className?: string;
+}) {
+  if (!fill) return <div className={`glass min-w-0 rounded-md p-4 sm:p-6 ${className}`}>{children}</div>;
   // fill: obsah nepřidává výšku řádku (na lg) — kartu natáhne soused a obsah se do ní vejde.
   return (
-    <div className="glass relative min-w-0 rounded-md lg:min-h-[32rem]">
-      <div className="p-4 sm:p-6 lg:absolute lg:inset-0 lg:overflow-y-auto">{children}</div>
+    <div className={`glass relative min-w-0 rounded-md md:min-h-[32rem] ${className}`}>
+      <div className="p-4 sm:p-6 md:absolute md:inset-0 md:overflow-y-auto">{children}</div>
     </div>
   );
 }
 
 function readLastVolume(): number {
   if (typeof window === "undefined") return 0.85;
-  const raw = localStorage.getItem("ai-radio-volume-last") ?? localStorage.getItem("ai-radio-volume");
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem("ai-radio-volume-last") ?? localStorage.getItem("ai-radio-volume");
+  } catch {
+    // storage zablokovaný
+  }
   const n = raw ? Number(raw) : 0.85;
   return Number.isFinite(n) && n > 0 ? n : 0.85;
 }

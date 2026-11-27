@@ -1,5 +1,13 @@
 import type { CSSProperties, ReactNode } from "react";
 import type { RadioNowPlaying, StationConfig } from "@/lib/types";
+import { FlipCover, TrackText } from "./NowPlayingFx";
+import {
+  COVER_LG_SIZES,
+  COVER_LG_WIDTHS,
+  coverSrcSetDensity,
+  coverSrcSetWidths,
+  coverUrl,
+} from "@/lib/cover-url";
 
 export function StationHeader({
   config,
@@ -14,18 +22,20 @@ export function StationHeader({
       <img
         src={config.logoUrl}
         alt=""
+        width={44}
+        height={44}
         className={`${compact ? "h-8 w-8 sm:h-9 sm:w-9" : "h-11 w-11"} shrink-0`}
       />
       <div className="min-w-0">
-        <p
-          className={`truncate font-[family-name:var(--font-display)] font-extrabold uppercase leading-none tracking-tight text-[var(--ink)] ${
-            compact ? "text-lg sm:text-xl" : "text-2xl sm:text-3xl"
-          }`}
-        >
-          {config.name}
-        </p>
+          <p
+            className={`truncate font-[family-name:var(--font-display)] font-semibold uppercase leading-none tracking-tight text-[var(--ink)] ${
+              compact ? "text-lg sm:text-xl" : "text-2xl sm:text-3xl"
+            }`}
+          >
+            {config.name}
+          </p>
         {config.tagline ? (
-          <p className="mt-1 truncate font-[family-name:var(--font-mono)] text-[10px] uppercase tracking-wider text-[var(--ink-muted)] sm:text-[11px]">
+          <p className="mt-1 truncate text-[11px] text-[var(--ink-muted)] sm:text-xs">
             {config.tagline}
           </p>
         ) : null}
@@ -88,14 +98,25 @@ export function LevelMeter({ active }: { active: boolean }) {
   );
 }
 
+/** Velikost obalu v CSS px (sm = h-10, md = h-20); lg je pružný (w-full). */
+const COVER_CSS_PX = { sm: 40, md: 80 } as const;
+/** Šířka `src` (záložní, bez srcSet) podle velikosti. */
+const COVER_SRC_W = { sm: 96, md: 160, lg: 320 } as const;
+
 export function Cover({
   src,
   size,
   className = "",
+  priority = false,
+  sizes,
 }: {
   src: string | null | undefined;
   size: "sm" | "md" | "lg";
   className?: string;
+  /** Hlavní obal „právě hraje“ — načíst hned a přednostně (LCP). */
+  priority?: boolean;
+  /** Jen pro lg: skutečná šířka v layoutu (výchozí = hlavní karta přehrávače). */
+  sizes?: string;
 }) {
   const dims =
     size === "lg" ? "w-full aspect-square" : size === "md" ? "h-20 w-20" : "h-10 w-10";
@@ -107,11 +128,31 @@ export function Cover({
       />
     );
   }
+  const srcSet =
+    size === "lg" ? coverSrcSetWidths(src, COVER_LG_WIDTHS) : coverSrcSetDensity(src, COVER_CSS_PX[size]);
+  const px = size === "lg" ? 320 : COVER_CSS_PX[size];
+  const eager = priority || size === "lg";
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
-      src={src}
+      src={coverUrl(src, COVER_SRC_W[size])}
+      srcSet={srcSet}
+      sizes={size === "lg" && srcSet ? (sizes ?? COVER_LG_SIZES) : undefined}
+      width={px}
+      height={px}
       alt=""
+      loading={eager ? "eager" : "lazy"}
+      decoding="async"
+      fetchPriority={priority ? "high" : undefined}
+      onError={(e) => {
+        // Proxy /api/cover selhal → jednou zkusit původní adresu (bez smyčky).
+        const el = e.currentTarget;
+        if (el.dataset.fallback) return;
+        el.dataset.fallback = "1";
+        el.removeAttribute("srcset");
+        el.removeAttribute("sizes");
+        el.src = src;
+      }}
       className={`${dims} ${className} shrink-0 bg-[var(--bg-panel)] object-cover`}
     />
   );
@@ -121,11 +162,17 @@ export function Cover({
 export function NowPlaying({
   track,
   placeholder,
+  subtitle,
   aside,
   children,
+  logoUrl = "/brand/logo.svg",
 }: {
   track: RadioNowPlaying | null;
   placeholder: string;
+  /** Logo stanice — místo obalu, když nic nehraje. */
+  logoUrl?: string;
+  /** Podnadpis, když nehraje skladba (např. jméno moderátora při mluveném slovu). */
+  subtitle?: string | null;
   /** Malá poznámka vpravo nahoře (kdo moderuje). */
   aside?: ReactNode;
   /** Průběh, tlačítko a hlasitost pod názvem. */
@@ -136,32 +183,19 @@ export function NowPlaying({
     <div className="glass relative overflow-hidden rounded-md">
       {/* Mobil: malý obal vedle názvu, tlačítka pod tím na celou šířku. Počítač: velký obal vlevo. */}
       <div className="relative grid grid-cols-[6.5rem_minmax(0,1fr)] items-center gap-x-4 gap-y-4 p-4 sm:grid-cols-[minmax(0,15rem)_minmax(0,1fr)] sm:gap-x-8 sm:gap-y-6 sm:p-8 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
-        <Cover
-          src={track?.thumbnail}
-          size="lg"
-          className="w-full rounded-sm sm:row-span-2"
-        />
+        <FlipCover src={track?.thumbnail || logoUrl} className="w-full sm:row-span-2" />
         <div className="flex min-w-0 flex-col justify-center sm:self-end">
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
             <div className="flex items-center gap-2">
               {track?.requested ? (
-                <span className="border border-[var(--accent)] px-1.5 py-0.5 font-[family-name:var(--font-mono)] text-[10px] font-medium uppercase tracking-wider text-[var(--accent-soft)]">
+                <span className="border border-[var(--accent)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-soft)]">
                   na přání
                 </span>
               ) : null}
             </div>
             {aside}
           </div>
-          <h1
-            className={`mt-1 line-clamp-3 font-extrabold leading-[1.05] tracking-tight text-[var(--ink)] sm:mt-3 ${
-              title.length > 34 ? "text-lg sm:text-3xl" : "text-xl sm:text-4xl"
-            }`}
-          >
-            {title}
-          </h1>
-          {track ? (
-            <p className="mt-0.5 truncate text-sm font-medium text-[var(--ink)]/85 sm:mt-1 sm:text-lg">{track.artist}</p>
-          ) : null}
+          <TrackText title={title} line={track ? track.artist : subtitle || null} />
         </div>
         {children ? <div className="col-span-2 min-w-0 sm:col-span-1 sm:col-start-2 sm:self-start">{children}</div> : null}
       </div>
@@ -188,7 +222,7 @@ export function DedicationNote({
   return (
     <figure className="mt-6 rounded-md border-l-2 border-[var(--accent)] bg-[var(--bg-panel)] px-[18px] py-4">
       {title ? (
-        <p className="mb-2 font-[family-name:var(--font-display)] text-xs font-semibold uppercase tracking-[0.14em] text-[var(--accent-soft)]">
+        <p className="mb-2 font-[family-name:var(--font-display)] text-sm font-medium text-[var(--accent-soft)]">
           {title}
         </p>
       ) : (
@@ -224,7 +258,7 @@ export function ListenButton({
     <button
       type="button"
       onClick={onToggle}
-      className="btn-glow inline-flex h-12 items-center gap-3 rounded-md pl-4 pr-6 font-[family-name:var(--font-display)] text-sm font-bold uppercase tracking-wider text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] w-full justify-center sm:w-auto sm:justify-start"
+      className="btn-glow inline-flex h-12 items-center gap-3 rounded-md pl-4 pr-6 font-[family-name:var(--font-display)] text-base font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] w-full justify-center sm:w-auto sm:justify-start"
       aria-label={playing ? "Zastavit" : "Poslouchat živě"}
     >
       {playing ? (
@@ -293,7 +327,7 @@ export function formatTime(iso: string | number | null | undefined): string {
   if (iso == null) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Prague" });
 }
 
 export function formatLength(sec: number | null | undefined): string {
@@ -324,7 +358,7 @@ export function LogRow({
     >
       {time !== undefined ? (
         <span
-          className={`w-11 shrink-0 font-[family-name:var(--font-mono)] text-xs tabular-nums ${
+          className={`w-11 shrink-0 font-[family-name:var(--font-data)] text-xs tabular-nums ${
             highlight ? "text-[var(--accent)]" : "text-[var(--ink-muted)]"
           }`}
         >
@@ -357,7 +391,7 @@ function LogTime({ iso }: { iso: string | undefined }) {
     ? null
     : sameDay(d, yesterday)
       ? "včera"
-      : d.toLocaleDateString("cs-CZ", { day: "numeric", month: "numeric" });
+      : d.toLocaleDateString("cs-CZ", { day: "numeric", month: "numeric", timeZone: "Europe/Prague" });
   return (
     <span className="flex flex-col leading-tight">
       {formatTime(iso)}

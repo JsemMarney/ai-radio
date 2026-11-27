@@ -1,3 +1,4 @@
+import { requireStudio } from "@/lib/studio-guard";
 import { NextResponse } from "next/server";
 import { ensureDownloadsDir } from "@/lib/library";
 import { createPlaylistJob, startPlaylistJob } from "@/lib/jobs";
@@ -9,11 +10,15 @@ import {
   parseSpotifyUrl,
   PLAYLIST_IMPORT_LIMIT,
 } from "@/lib/spotify";
+import { withStation } from "@/lib/stations";
+import { publicError } from "@/lib/api-error";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
-export async function POST(request: Request) {
+async function handlePOST(request: Request) {
+  const denied = await requireStudio(request);
+  if (denied) return denied;
   let body: { url?: string };
   try {
     body = await request.json();
@@ -104,9 +109,9 @@ export async function POST(request: Request) {
       jobs,
     });
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "Import selhal.";
-    console.error("[import]", message);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: publicError(error, "Import selhal.", { context: "[import]" }) }, { status: 500 });
   }
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const POST = withStation(handlePOST);

@@ -1,5 +1,7 @@
 import { brokerFetch } from "@/lib/radio-broker";
 import { createLimiter, listenerKeys } from "@/lib/listener-keys";
+import { readBodyCapped } from "@/lib/fivem-report";
+import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -7,17 +9,20 @@ export const dynamic = "force-dynamic";
 const limited = createLimiter(6);
 
 /** Týdenní žebříček kvízu + otázka dne (když dnes zazněla). */
-export async function GET() {
+async function handleGET() {
   const res = await brokerFetch("/activities");
   if (!res.ok) return Response.json({ board: { week: "", top: [] }, question: null });
   return Response.json(await res.json(), { headers: { "Cache-Control": "no-store" } });
 }
 
 /** Odpověď na otázku dne — jedna na posluchače. */
-export async function POST(request: Request) {
+async function handlePOST(request: Request) {
   let body: { name?: unknown; text?: unknown; client?: unknown };
+  const raw = await readBodyCapped(request, 16 * 1024).catch(() => null);
+  if (raw === null) return Response.json({ ok: false, error: "Moc velký požadavek." }, { status: 413 });
   try {
-    body = (await request.json()) as typeof body;
+    const parsed: unknown = JSON.parse(raw);
+    body = parsed && typeof parsed === "object" ? (parsed as typeof body) : {};
   } catch {
     return Response.json({ ok: false, error: "Neplatný JSON." }, { status: 400 });
   }
@@ -36,3 +41,7 @@ export async function POST(request: Request) {
   };
   return Response.json(data, { status: res.ok ? 200 : res.status });
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const GET = withStation(handleGET);
+export const POST = withStation(handlePOST);

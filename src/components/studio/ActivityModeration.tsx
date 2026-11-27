@@ -1,11 +1,29 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
 
-type Answer = { id: string; name: string; text: string; flagged: boolean; hidden: boolean; at: number };
+const PAGE = 300;
+
+type Answer = {
+  id: string;
+  name: string;
+  text: string;
+  flagged: boolean;
+  hidden: boolean;
+  at: number;
+  /** false = text neprojde kontrolou éteru. */
+  airOk?: boolean;
+};
 type QuizTip = { id: string; name: string; guess: string; correct: boolean; flagged: boolean; hidden: boolean };
 type Data = {
-  question: { text: string; askedAt: number | null; readAt: number | null; answers: Answer[] } | null;
+  question: {
+    text: string;
+    askedAt: number | null;
+    readAt: number | null;
+    answers: Answer[];
+    total?: number;
+  } | null;
   board: { id: string; name: string; points: number }[];
   quiz: {
     kind: "year" | "artist";
@@ -17,7 +35,7 @@ type Data = {
 };
 
 function time(at: number): string {
-  return new Date(at).toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit" });
+  return new Date(at).toLocaleTimeString("cs-CZ", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Prague" });
 }
 
 /** Studio: kontrola toho, co posluchači poslali do kvízu a na otázku dne — skrytá věc nezazní. */
@@ -25,25 +43,45 @@ export function ActivityModeration() {
   const [data, setData] = useState<Data | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Počet načtených stránek po PAGE odpovědích; obnova každých 10 s načte všechny znovu.
+  const [pages, setPages] = useState(1);
+
   const load = useCallback(async () => {
     try {
-      const res = await fetch("/api/radio/activities/moderation", { cache: "no-store" });
-      if (!res.ok) throw new Error();
-      setData((await res.json()) as Data);
+      let merged: Data | null = null;
+      for (let p = 0; p < pages; p++) {
+        const res = await fetch(`/api/radio/activities/moderation?limit=${PAGE}&offset=${p * PAGE}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) throw new Error();
+        const d = (await res.json()) as Data;
+        if (!merged) merged = d;
+        else if (merged.question && d.question) merged.question.answers.push(...d.question.answers);
+      }
+      if (merged) setData(merged);
       setError(null);
     } catch {
       setError("Rádio teď neodpovídá.");
     }
-  }, []);
+  }, [pages]);
 
-  useEffect(() => {
-    const first = setTimeout(() => void load(), 0);
-    const timer = setInterval(() => void load(), 10_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, [load]);
+  useVisiblePoll(load, 10_000, { resetKey: pages });
+
+  async function hideAllFlagged() {
+    if (!window.confirm("Skrýt všechny označené odpovědi na otázku dne? Skryté nezazní v éteru.")) return;
+    try {
+      const res = await fetch("/api/radio/activities/moderation", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "hideAllFlagged" }),
+      });
+      const d = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!d.ok) setError(d.error ?? "Nepovedlo se.");
+    } catch {
+      setError("Nepovedlo se.");
+    }
+    void load();
+  }
 
   async function act(target: "answer" | "quiz" | "player", id: string, hidden: boolean) {
     try {
@@ -131,6 +169,11 @@ export function ActivityModeration() {
                           <span className="text-[var(--ink)]">{a.name || "bez jména"}</span>
                           <span className="text-[var(--ink-faint)]"> · {time(a.at)}</span>
                           {a.flagged ? <span className="text-[var(--danger)]"> · sprosté, nezazní</span> : null}
+                          {a.airOk === false ? (
+                            <span className="ml-1 rounded-full border border-[var(--danger)] px-2 text-xs text-[var(--danger)]">
+                              nepustí se do éteru
+                            </span>
+                          ) : null}
                           <span className="block text-[var(--ink-muted)]">{a.text}</span>
                         </span>
                         {!data.question!.readAt ? hideBtn(a.hidden, () => void act("answer", a.id, !a.hidden)) : null}
@@ -140,6 +183,31 @@ export function ActivityModeration() {
                 ) : (
                   <p className="mt-1 text-[var(--ink-faint)]">Zatím žádná odpověď.</p>
                 )}
+                {data.question.answers.length ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)]">
+                    <span>
+                      Zobrazeno {data.question.answers.length} z {data.question.total ?? data.question.answers.length} odpovědí
+                    </span>
+                    {data.question.answers.length < (data.question.total ?? 0) ? (
+                      <button
+                        type="button"
+                        onClick={() => setPages((p) => p + 1)}
+                        className="rounded-full border border-[var(--line-strong)] px-3 py-0.5 transition-colors hover:border-[var(--accent)] hover:text-[var(--ink)]"
+                      >
+                        Načíst další
+                      </button>
+                    ) : null}
+                    {!data.question.readAt ? (
+                      <button
+                        type="button"
+                        onClick={() => void hideAllFlagged()}
+                        className="rounded-full border border-[var(--line-strong)] px-3 py-0.5 transition-colors hover:border-[var(--danger)] hover:text-[var(--danger)]"
+                      >
+                        Skrýt všechny označené
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </>
             ) : (
               <p className="text-[var(--ink-faint)]">Dnes ještě nebyla.</p>

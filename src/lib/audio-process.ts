@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
-import { copyFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { chmod, copyFile, mkdtemp, rename, unlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import { promisify } from "node:util";
 import { BROADCAST_FILENAME } from "@/lib/library";
 import { existsSync, readdirSync } from "node:fs";
@@ -12,6 +13,36 @@ import {
 } from "@/lib/fade-math";
 
 const execFileAsync = promisify(execFile);
+
+let lowPrio: { base: string; path: Promise<string> } | null = null;
+
+/**
+ * ffmpeg s nízkou prioritou pro remaster / analýzy (nesmí rušit živé vysílání).
+ * Linux/macOS: wrapper skript přes `nice -n 10` (exec → stejné PID, kill funguje). Windows /
+ * bez `nice` / nefunkční wrapper → obyčejný ffmpeg. RADIO_ANALYSIS_NICE=0 vypne.
+ */
+export function lowPriorityFfmpeg(ffmpeg: string): Promise<string> {
+  if (lowPrio?.base === ffmpeg) return lowPrio.path;
+  const resolved = (async (): Promise<string> => {
+    if (process.platform === "win32" || process.env.RADIO_ANALYSIS_NICE === "0") return ffmpeg;
+    const nice = ["/usr/bin/nice", "/bin/nice"].find((p) => existsSync(p));
+    if (!nice) return ffmpeg;
+    try {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "ai-radio-nice-"));
+      const script = path.join(dir, "ffmpeg-nice");
+      const q = (x: string) => `'${x.replace(/'/g, `'\\''`)}'`;
+      await writeFile(script, `#!/bin/sh\nexec ${q(nice)} -n 10 ${q(ffmpeg)} "$@"\n`, { mode: 0o755 });
+      await chmod(script, 0o755);
+      // Ověřit, že jde spustit (tmp může být noexec) — jinak zpět na obyčejný ffmpeg.
+      await execFileAsync(script, ["-hide_banner", "-version"], { timeout: 10_000 });
+      return script;
+    } catch {
+      return ffmpeg;
+    }
+  })();
+  lowPrio = { base: ffmpeg, path: resolved };
+  return resolved;
+}
 
 export type AudioTrim = {
   trimStart: number;
@@ -36,6 +67,8 @@ export type AudioProcessSettings = {
   trimSilence: boolean;
   /** Usek na přesnou délku skladby dle Spotify (bez YT intro/outro). */
   catalogAlign: boolean;
+  /** Chytřejší ořez intra videoklipu (nástup hudby z obálky hlasitosti); RADIO_INTRO_TRIM=0 vypne. */
+  introTrim: boolean;
 };
 
 function normalizeCrossfadePreset(raw: string): CrossfadeCurvePreset {
@@ -92,6 +125,7 @@ export function getAudioProcessSettings(): AudioProcessSettings {
     normalize: process.env.RADIO_AUDIO_NORMALIZE !== "0",
     trimSilence: process.env.RADIO_SILENCE_TRIM !== "0",
     catalogAlign: process.env.RADIO_CATALOG_ALIGN !== "0",
+    introTrim: process.env.RADIO_INTRO_TRIM !== "0",
   };
 }
 
@@ -111,9 +145,11 @@ export async function probeSilenceBoundaries(
   let stderr = "";
   try {
     const result = await execFileAsync(
-      ffmpeg,
+      await lowPriorityFfmpeg(ffmpeg),
       [
         "-hide_banner",
+        "-threads",
+        "1",
         "-i",
         filepath,
         "-af",
@@ -171,41 +207,345 @@ function parseSilenceDetect(
   return { trimStart, trimEnd, playDuration };
 }
 
-async function measureMeanVolume(
+/** Obálka hlasitosti (dB na snímek) — jeden průchod ffmpeg, PCM přes pipe, výpočet v Node. */
+export type LoudnessEnvelope = {
+  frameSec: number;
+  /** RMS v dBFS na snímek (spodní mez −90). */
+  db: number[];
+};
+
+const ENVELOPE_FRAME_SEC = 0.1;
+const ENVELOPE_RATE = 8000;
+const ENVELOPE_MAX_SEC = 1200;
+
+export async function probeLoudnessEnvelope(
   filepath: string,
   ffmpeg: string,
-  startSec: number,
-): Promise<number | null> {
-  try {
-    const result = await execFileAsync(
-      ffmpeg,
+): Promise<LoudnessEnvelope | null> {
+  const frameLen = Math.round(ENVELOPE_FRAME_SEC * ENVELOPE_RATE);
+  const db: number[] = [];
+  let sumSq = 0;
+  let inFrame = 0;
+  let carry: Buffer | null = null;
+
+  const pushSample = (s: number) => {
+    sumSq += s * s;
+    inFrame += 1;
+    if (inFrame >= frameLen) {
+      const ms = sumSq / frameLen / (32768 * 32768);
+      db.push(ms > 1e-9 ? Math.max(-90, 10 * Math.log10(ms)) : -90);
+      sumSq = 0;
+      inFrame = 0;
+    }
+  };
+
+  const niceFfmpeg = await lowPriorityFfmpeg(ffmpeg);
+  const ok = await new Promise<boolean>((resolve) => {
+    const child = spawn(
+      niceFfmpeg,
       [
-        "-y",
-        "-ss",
-        String(Math.max(0, startSec)),
+        "-v",
+        "error",
+        "-threads",
+        "1",
         "-i",
         filepath,
         "-t",
+        String(ENVELOPE_MAX_SEC),
+        "-vn",
+        "-ac",
         "1",
-        "-af",
-        "volumedetect",
+        "-ar",
+        String(ENVELOPE_RATE),
         "-f",
-        "null",
+        "s16le",
         "-",
       ],
-      { timeout: 30_000, maxBuffer: 1024 * 1024 },
+      { stdio: ["ignore", "pipe", "ignore"] },
     );
-    const stderr = String(result.stderr ?? "");
-    const match = stderr.match(/mean_volume:\s*([-\d.]+)/);
-    return match ? parseFloat(match[1]!) : null;
-  } catch (error: unknown) {
-    const stderr =
-      error && typeof error === "object" && "stderr" in error
-        ? String((error as { stderr: Buffer }).stderr)
-        : "";
-    const match = stderr.match(/mean_volume:\s*([-\d.]+)/);
-    return match ? parseFloat(match[1]!) : null;
+    const timer = setTimeout(() => child.kill("SIGKILL"), 180_000);
+    child.stdout.on("data", (chunk: Buffer) => {
+      const buf: Buffer = carry ? Buffer.concat([carry, chunk]) : chunk;
+      const even = buf.length - (buf.length % 2);
+      for (let i = 0; i < even; i += 2) pushSample(buf.readInt16LE(i));
+      carry = even < buf.length ? buf.subarray(even) : null;
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve(code === 0);
+    });
+  });
+
+  if (!ok || db.length < 10) return null;
+  return { frameSec: ENVELOPE_FRAME_SEC, db };
+}
+
+function medianOf(values: number[]): number {
+  if (values.length === 0) return -90;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)]!;
+}
+
+function percentileOf(values: number[], p: number): number {
+  if (values.length === 0) return -90;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))]!;
+}
+
+/** Střední hlasitost (dB, výkonový průměr) okna [startSec, startSec+lenSec); null mimo obálku. */
+function windowMeanDb(
+  env: LoudnessEnvelope,
+  startSec: number,
+  lenSec: number,
+): number | null {
+  const a = Math.round(startSec / env.frameSec);
+  const b = Math.round((startSec + lenSec) / env.frameSec);
+  if (a < 0 || b > env.db.length || b <= a) return null;
+  let sum = 0;
+  for (let i = a; i < b; i += 1) sum += 10 ** (env.db[i]! / 10);
+  return 10 * Math.log10(Math.max(sum / (b - a), 1e-9));
+}
+
+export type IntroOnset = {
+  /** Kde ořezat (s) — nízký bod těsně před nástupem. */
+  trimStart: number;
+  /** Přesný nástup hudby (s). */
+  onset: number;
+  /** Skok hlasitosti před → po (dB). */
+  jumpDb: number;
+  beforeDb: number;
+  afterDb: number;
+};
+
+export type IntroDetectOptions = {
+  /** Nejpozdější možný trimStart (s). */
+  maxStart: number;
+  /** Min. skok hlasitosti (dB). */
+  minJumpDb: number;
+  /** Úvod musí být o tolik dB pod referenční hlasitostí skladby. */
+  minBelowRefDb: number;
+  /** Min. délka úvodu (s); nástupy dřív se ignorují. */
+  minIntroSec: number;
+};
+
+/**
+ * Hledá největší trvalý vzestup hlasitosti (median před/po) v [minIntroSec, maxStart].
+ * Vrací null, pokud si není dost jistý — pak se nemá řezat.
+ */
+export function detectIntroOnset(
+  env: LoudnessEnvelope,
+  opts: IntroDetectOptions,
+): IntroOnset | null {
+  const fs = env.frameSec;
+  const n = env.db.length;
+  const ref = percentileOf(env.db, 0.8);
+  const win = Math.round(3 / fs);
+  const sustain = Math.round(8 / fs);
+  const first = Math.max(1, Math.round(opts.minIntroSec / fs));
+  const last = Math.min(Math.round(opts.maxStart / fs) + win, n - win - 1);
+  if (last <= first) return null;
+
+  type Cand = { i: number; jump: number; before: number; after: number };
+  const cands: Cand[] = [];
+  for (let i = first; i <= last; i += 2) {
+    const before = medianOf(env.db.slice(Math.max(0, i - win), i));
+    const after = medianOf(env.db.slice(i, i + win));
+    const afterLong = medianOf(env.db.slice(i, Math.min(n, i + sustain)));
+    const jump = after - before;
+    if (jump < opts.minJumpDb) continue;
+    if (afterLong < ref - 9) continue; // po nástupu musí být hudební úroveň
+    if (before > ref - opts.minBelowRefDb) continue;
+    cands.push({ i, jump, before, after });
   }
+  if (cands.length === 0) return null;
+
+  const bestJump = Math.max(...cands.map((c) => c.jump));
+  // Nejranější kandidát s téměř maximálním skokem (intro je vždy před hlavní skladbou).
+  const pick = cands.find(
+    (c) => c.jump >= bestJump - 3 && c.jump >= bestJump * 0.75,
+  )!;
+
+  const thr = (pick.before + pick.after) / 2;
+  let onsetI = -1;
+  const from = Math.max(0, pick.i - Math.round(2 / fs));
+  const to = Math.min(n - 6, pick.i + Math.round(3 / fs));
+  for (let i = from; i <= to; i += 1) {
+    let allAbove = true;
+    for (let k = 0; k < 5; k += 1) {
+      if (env.db[i + k]! < thr) {
+        allAbove = false;
+        break;
+      }
+    }
+    if (allAbove) {
+      onsetI = i;
+      break;
+    }
+  }
+  if (onsetI < 0) return null;
+
+  // Řez v klidu těsně před nástupem: poslední snímek do +3 dB od minima (neřezat doprostřed taktu / slova).
+  const lo = Math.max(0, onsetI - Math.round(0.8 / fs));
+  let minDb = Infinity;
+  for (let i = lo; i <= onsetI; i += 1) minDb = Math.min(minDb, env.db[i]!);
+  let cutI = onsetI;
+  for (let i = onsetI; i >= lo; i -= 1) {
+    if (env.db[i]! <= minDb + 3) {
+      cutI = i;
+      break;
+    }
+  }
+  const trimStart = Math.max(0, cutI * fs);
+  if (trimStart > opts.maxStart) return null;
+  return {
+    trimStart,
+    onset: onsetI * fs,
+    jumpDb: pick.jump,
+    beforeDb: pick.before,
+    afterDb: pick.after,
+  };
+}
+
+export type SongStartDecision = {
+  trimStart: number;
+  trimEnd: number;
+  method: "onset" | "window" | "conservative-onset" | "none";
+  onset?: IntroOnset;
+};
+
+/** Okno délky katalogu podle podobnosti hlasitosti (záloha, když nástup není jistý). */
+export function windowByLoudness(
+  env: LoudnessEnvelope,
+  probedDuration: number,
+  catalogDuration: number,
+): { trimStart: number; trimEnd: number } {
+  if (probedDuration <= catalogDuration + 1) {
+    return {
+      trimStart: 0,
+      trimEnd: Math.max(0, probedDuration - catalogDuration),
+    };
+  }
+  const maxStart = probedDuration - catalogDuration;
+  const refT = Math.min(
+    maxStart * 0.35 + catalogDuration * 0.4,
+    probedDuration - 6,
+  );
+  const refVals = [0, 3, 6]
+    .map((o) => windowMeanDb(env, refT + o, 1))
+    .filter((v): v is number => v !== null);
+  const refMean =
+    refVals.length > 0
+      ? refVals.reduce((a, b) => a + b, 0) / refVals.length
+      : -17;
+
+  let bestStart = 0;
+  let bestScore = -Infinity;
+  for (let start = 0; start <= maxStart; start += 2) {
+    const head = windowMeanDb(env, start, 1);
+    const mid = windowMeanDb(env, start + catalogDuration * 0.45, 1);
+    const tail = windowMeanDb(env, start + catalogDuration - 3, 1);
+    if (head === null || mid === null || tail === null) continue;
+    const match =
+      -Math.abs(head - refMean) -
+      Math.abs(mid - refMean) -
+      Math.abs(tail - refMean);
+    const body = -(Math.abs(head - mid) + Math.abs(mid - tail));
+    const score = match + body * 0.35;
+    if (score > bestScore) {
+      bestScore = score;
+      bestStart = start;
+    }
+  }
+  return {
+    trimStart: bestStart,
+    trimEnd: Math.max(0, probedDuration - bestStart - catalogDuration),
+  };
+}
+
+/** Horní meze ořezu začátku bez katalogu (s a podíl délky); výsledek vždy ≥ MIN_RESULT_SEC. */
+const NOCATALOG_MAX_START_SEC = 45;
+const NOCATALOG_MAX_START_FRAC = 0.25;
+const MIN_RESULT_SEC = 30;
+const CATALOG_MAX_DELTA_SEC = 75;
+
+function conservativeOpts(
+  probedDuration: number,
+  minJumpDb: number,
+): IntroDetectOptions {
+  return {
+    maxStart: Math.min(
+      NOCATALOG_MAX_START_SEC,
+      probedDuration * NOCATALOG_MAX_START_FRAC,
+      probedDuration - MIN_RESULT_SEC,
+    ),
+    minJumpDb,
+    minBelowRefDb: minJumpDb,
+    minIntroSec: 3,
+  };
+}
+
+/**
+ * Rozhodne, kde začíná skladba. Čistá funkce nad obálkou (testovatelná bez ffmpeg).
+ * Při nejistotě: s katalogem záložní okno podle hlasitosti (staré chování), bez katalogu neřeže.
+ */
+export function decideSongStart(
+  env: LoudnessEnvelope,
+  probedDuration: number,
+  catalogDuration: number | null | undefined,
+  opts: { introTrim: boolean; catalogAlign: boolean },
+): SongStartDecision {
+  const hasCatalog = !!catalogDuration && catalogDuration > 20;
+  const delta = hasCatalog ? probedDuration - catalogDuration! : 0;
+
+  if (hasCatalog && opts.catalogAlign && delta > 1) {
+    if (opts.introTrim && delta <= CATALOG_MAX_DELTA_SEC) {
+      const onset = detectIntroOnset(env, {
+        maxStart: Math.min(delta + 1.5, probedDuration - MIN_RESULT_SEC),
+        minJumpDb: 12,
+        minBelowRefDb: 8,
+        minIntroSec: 1.5,
+      });
+      if (onset && probedDuration - onset.trimStart >= MIN_RESULT_SEC) {
+        let trimEnd = Math.max(
+          0,
+          probedDuration - onset.trimStart - catalogDuration!,
+        );
+        // Nikdy neuříznout hudbu: když by řezaný konec byl ještě hlasitý, konec nechat.
+        if (trimEnd > 0.5) {
+          const cutAt = probedDuration - trimEnd;
+          const ref = percentileOf(env.db, 0.8);
+          const tailDb = windowMeanDb(env, cutAt, Math.min(2, trimEnd));
+          if (tailDb !== null && tailDb > ref - 6) trimEnd = 0;
+        }
+        return { trimStart: onset.trimStart, trimEnd, method: "onset", onset };
+      }
+    }
+    const w = windowByLoudness(env, probedDuration, catalogDuration!);
+    return { ...w, method: "window" };
+  }
+
+  // Zdroj ≈ katalog nebo bez katalogu: jen konzervativní detekce dlouhého ne-hudebního intra.
+  // Zdroj ≈ katalog: žádné ořezávání konce (jako dřív).
+  const align = { trimStart: 0, trimEnd: 0 };
+  if (opts.introTrim) {
+    const onset = detectIntroOnset(
+      env,
+      conservativeOpts(probedDuration, hasCatalog ? 20 : 15),
+    );
+    if (onset) {
+      return {
+        trimStart: onset.trimStart,
+        trimEnd: align.trimEnd,
+        method: "conservative-onset",
+        onset,
+      };
+    }
+  }
+  return { ...align, method: "none" };
 }
 
 /** Najde okno délky Spotify — jen samotná skladba, bez YT balastu na začátku/konci. */
@@ -214,6 +554,7 @@ export async function probeBestSongWindow(
   ffmpeg: string,
   probedDuration: number,
   catalogDuration: number,
+  settings = getAudioProcessSettings(),
 ): Promise<{ trimStart: number; trimEnd: number }> {
   if (probedDuration <= catalogDuration + 1) {
     return {
@@ -221,75 +562,13 @@ export async function probeBestSongWindow(
       trimEnd: Math.max(0, probedDuration - catalogDuration),
     };
   }
-
-  const maxStart = probedDuration - catalogDuration;
-  const refT = Math.min(
-    maxStart * 0.35 + catalogDuration * 0.4,
-    probedDuration - 6,
-  );
-  const refSamples = await Promise.all([
-    measureMeanVolume(filepath, ffmpeg, refT),
-    measureMeanVolume(filepath, ffmpeg, refT + 3),
-    measureMeanVolume(filepath, ffmpeg, refT + 6),
-  ]);
-  const refVals = refSamples.filter((v): v is number => v !== null);
-  const refMean =
-    refVals.length > 0
-      ? refVals.reduce((a, b) => a + b, 0) / refVals.length
-      : -17;
-
-  let bestStart = 0;
-  let bestScore = -Infinity;
-
-  for (let start = 0; start <= maxStart; start += 2) {
-    const head = await measureMeanVolume(filepath, ffmpeg, start);
-    const mid = await measureMeanVolume(
-      filepath,
-      ffmpeg,
-      start + catalogDuration * 0.45,
-    );
-    const tail = await measureMeanVolume(
-      filepath,
-      ffmpeg,
-      start + catalogDuration - 3,
-    );
-    if (head === null || mid === null || tail === null) continue;
-
-    const match =
-      -Math.abs(head - refMean) -
-      Math.abs(mid - refMean) -
-      Math.abs(tail - refMean);
-    const body = -(Math.abs(head - mid) + Math.abs(mid - tail));
-    const score = match + body * 0.35;
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestStart = start;
-    }
-  }
-
-  const trimEnd = Math.max(0, probedDuration - bestStart - catalogDuration);
-  return { trimStart: bestStart, trimEnd };
-}
-
-/** @deprecated — použij probeBestSongWindow */
-export async function probeCatalogAlignTrim(
-  filepath: string,
-  ffmpeg: string,
-  probedDuration: number,
-  catalogDuration: number,
-  silenceTrim: AudioTrim,
-): Promise<{ trimStart: number; trimEnd: number }> {
-  const window = await probeBestSongWindow(
-    filepath,
-    ffmpeg,
-    probedDuration,
-    catalogDuration,
-  );
-  return {
-    trimStart: Math.max(silenceTrim.trimStart, window.trimStart),
-    trimEnd: Math.max(silenceTrim.trimEnd, window.trimEnd),
-  };
+  const env = await probeLoudnessEnvelope(filepath, ffmpeg);
+  if (!env) return { trimStart: 0, trimEnd: 0 };
+  const d = decideSongStart(env, probedDuration, catalogDuration, {
+    introTrim: settings.introTrim,
+    catalogAlign: true,
+  });
+  return { trimStart: d.trimStart, trimEnd: d.trimEnd };
 }
 
 /** Délka slyšitelného audia (bez koncového ticha / MP3 paddingu). */
@@ -710,7 +989,6 @@ export function buildCrossfadeFilterGraphLegacy(
   settings = getAudioProcessSettings(),
 ): string {
   const d = fadeSec.toFixed(3);
-  const c1 = settings.crossfadeCurve;
   const c2 = settings.crossfadeCurve;
   const enhance = buildEnhanceFilter({ ...settings, trimSilence: false });
   const duck = getDuckVolume().toFixed(4);
@@ -755,26 +1033,29 @@ export async function masterTrackFile(
   let trimStart = Math.max(0, boundaries.trimStart);
   let trimEnd = Math.max(0, boundaries.trimEnd);
 
-  if (
+  const wantCatalog = !!(
     settings.catalogAlign &&
     catalogDuration &&
-    catalogDuration > 20 &&
-    before > catalogDuration + 1
-  ) {
-    const window = await probeBestSongWindow(
-      inputPath,
-      ffmpeg,
-      before,
-      catalogDuration,
-    );
-    trimStart = Math.max(trimStart, window.trimStart);
-    trimEnd = Math.max(trimEnd, window.trimEnd);
+    catalogDuration > 20
+  );
+  if (before > 20 && (wantCatalog || settings.introTrim)) {
+    const env = await probeLoudnessEnvelope(inputPath, ffmpeg);
+    if (env) {
+      const decision = decideSongStart(
+        env,
+        before,
+        catalogDuration,
+        { introTrim: settings.introTrim, catalogAlign: settings.catalogAlign },
+      );
+      trimStart = Math.max(trimStart, decision.trimStart);
+      trimEnd = Math.max(trimEnd, decision.trimEnd);
+    }
   }
 
   const tempPath = `${outputPath}.tmp.mp3`;
   const playDuration = Math.max(0, before - trimStart - trimEnd);
 
-  const args = ["-y"];
+  const args = ["-y", "-threads", "1"];
   if (trimStart > 0.01) args.push("-ss", String(trimStart));
   args.push(
     "-i",
@@ -782,28 +1063,35 @@ export async function masterTrackFile(
     ...(playDuration > 0.5 ? ["-t", String(playDuration)] : []),
     "-vn",
     "-af",
-    buildEnhanceFilter(settings),
+    // Krátký fade-in jen po ořezu začátku (řez uvnitř zdroje by jinak lupl).
+    (trimStart > 0.01 ? "afade=t=in:st=0:d=0.05," : "") +
+      buildEnhanceFilter(settings),
     ...mp3EncodeArgs(undefined, tempPath),
   );
 
-  await execFileAsync(ffmpeg, args, { timeout: 600_000 });
+  try {
+    await execFileAsync(await lowPriorityFfmpeg(ffmpeg), args, { timeout: 600_000 });
+  } catch (error) {
+    // Spadlý / zabitý (timeout) ffmpeg nechá rozepsaný .tmp — neuklizený by ležel napořád.
+    await unlink(tempPath).catch(() => {});
+    throw error;
+  }
 
   const after = (await probeDuration(tempPath)) ?? 0;
   const expected = playDuration > 0 ? playDuration : before;
   if (expected > 15 && after < expected * 0.5) {
-    const { unlink } = await import("node:fs/promises");
     await unlink(tempPath).catch(() => {});
     throw new Error(
       `Remaster výstup příliš krátký (${after.toFixed(1)} s, očekáváno ~${expected.toFixed(0)} s)`,
     );
   }
 
-  const { rename } = await import("node:fs/promises");
   await rename(tempPath, outputPath);
 
   return {
     trimStart,
-    trimEnd: boundaries.trimEnd,
+    // Skutečně použitý ořez konce (max z ticha a rozhodnutí o začátku skladby), ne jen ze silencedetect.
+    trimEnd,
     playDuration: after > 0 ? after : expected,
   };
 }
@@ -826,7 +1114,15 @@ export async function renderBroadcastFile(
     settings,
     catalogDuration,
   );
-  await copyFile(masterPath, broadcastPath);
+  // Engine / PcmDeck může broadcast soubor číst souběžně → kopie do tmp a atomický rename.
+  const tmpBroadcast = `${broadcastPath}.tmp`;
+  try {
+    await copyFile(masterPath, tmpBroadcast);
+    await rename(tmpBroadcast, broadcastPath);
+  } catch (err) {
+    await unlink(tmpBroadcast).catch(() => {});
+    throw err;
+  }
 
   return { masterPath, broadcastPath, trim };
 }

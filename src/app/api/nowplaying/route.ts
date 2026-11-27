@@ -3,11 +3,12 @@ import { getPublicStreamUrl } from "@/lib/icecast-config";
 import { areSongRequestsEnabled } from "@/lib/song-requests";
 import { brokerFetch } from "@/lib/radio-broker";
 import { getStreamBitrate } from "@/lib/ffmpeg";
+import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET(request: Request) {
+async function handleGET(request: Request) {
   const origin = new URL(request.url).origin;
   const res = await brokerFetch("/status");
   const bitrateKbps = Math.floor(getStreamBitrate() / 1000);
@@ -80,3 +81,6 @@ export async function GET(request: Request) {
     },
   });
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const GET = withStation(handleGET);

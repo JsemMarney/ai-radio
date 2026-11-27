@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { getDownloadsDir } from "@/lib/library";
+import { getDataDir } from "@/lib/library";
 import { stationClock } from "@/lib/station-time";
 
 /**
@@ -31,7 +31,7 @@ const CATCH_UP_MIN = 5;
 const MAX_ENTRIES = 50;
 
 function filePath(): string {
-  return path.join(getDownloadsDir(), "schedule.json");
+  return path.join(getDataDir(), "schedule.json");
 }
 
 export async function loadSchedule(): Promise<ScheduleEntry[]> {

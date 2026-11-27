@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
 import { Cover } from "@/components/player/BroadcastUi";
 import type { SongSuggestion } from "@/lib/suggestions";
 
@@ -30,14 +31,7 @@ export function SuggestionsPanel() {
     }
   }, []);
 
-  useEffect(() => {
-    const first = setTimeout(() => void load(), 0);
-    const timer = setInterval(() => void load(), 30_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, [load]);
+  useVisiblePoll(load, 30_000);
 
   async function act(id: string, action: "download" | "dismiss") {
     setBusyId(id);
@@ -71,6 +65,34 @@ export function SuggestionsPanel() {
   const fresh = items.filter((s) => s.status === "new");
   const downloading = items.filter((s) => s.status === "downloading");
 
+  /** Všechny nové návrhy do schránky (jeden odkaz na řádek) — vložit v lokálním studiu do Importu. */
+  async function copyAll() {
+    try {
+      await navigator.clipboard.writeText(fresh.map((s) => s.url).join("\n"));
+      setCopiedId("all");
+      setTimeout(() => setCopiedId((c) => (c === "all" ? null : c)), 2000);
+    } catch {
+      setError("Schránka nejde — použij Stáhnout soubor.");
+    }
+  }
+
+  /** Návrhy jako JSON soubor — v Importu „Načíst ze souboru“ (nebo vložit celý obsah). */
+  function downloadJson() {
+    const data = fresh.map((s) => ({
+      artist: s.artist,
+      title: s.title,
+      url: s.url,
+      from: s.from ?? null,
+      votes: s.votes,
+    }));
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `navrhy-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
   return (
     <section>
       <div className="mb-3 flex items-baseline justify-between gap-3">
@@ -81,6 +103,25 @@ export function SuggestionsPanel() {
           </span>
         ) : null}
       </div>
+
+      {fresh.length ? (
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void copyAll()}
+            className="rounded-full border border-[var(--line-strong)] px-3 py-1 text-xs transition-colors hover:border-[var(--ink)]"
+          >
+            {copiedId === "all" ? "Zkopírováno ✓" : `Kopírovat všechny odkazy (${fresh.length})`}
+          </button>
+          <button
+            type="button"
+            onClick={downloadJson}
+            className="rounded-full border border-[var(--line-strong)] px-3 py-1 text-xs transition-colors hover:border-[var(--ink)]"
+          >
+            Stáhnout JSON
+          </button>
+        </div>
+      ) : null}
 
       {!fresh.length ? (
         <p className="text-sm text-[var(--ink-muted)]">Zatím nikdo nic nenavrhl.</p>

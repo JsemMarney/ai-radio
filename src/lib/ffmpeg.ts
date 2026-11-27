@@ -32,9 +32,13 @@ const FFMPEG_CANDIDATES = [
   "/usr/local/bin/ffmpeg",
 ].filter(Boolean) as string[];
 
-let cachedFfmpeg: string | null | undefined;
+/** Cachuje se jen nalezená cesta; neúspěch jen na FFMPEG_FAIL_TTL_MS (přetížený stroj ≠ chybějící ffmpeg). */
+let cachedFfmpeg: string | null = null;
+let ffmpegFailedAt = 0;
+let ffmpegResolving: Promise<string | null> | null = null;
 
-const FFMPEG_PROBE_TIMEOUT_MS = 3_000;
+const FFMPEG_PROBE_TIMEOUT_MS = 10_000;
+const FFMPEG_FAIL_TTL_MS = 30_000;
 
 function isFileCandidate(candidate: string): boolean {
   return (
@@ -74,24 +78,37 @@ async function resolveFfmpegFromPath(): Promise<string | null> {
   }
 }
 
-export async function resolveFfmpeg(): Promise<string | null> {
-  if (cachedFfmpeg !== undefined) return cachedFfmpeg;
+export function resolveFfmpeg(): Promise<string | null> {
+  if (cachedFfmpeg) return Promise.resolve(cachedFfmpeg);
+  if (ffmpegFailedAt && Date.now() - ffmpegFailedAt < FFMPEG_FAIL_TTL_MS) return Promise.resolve(null);
+  // Souběžná volání sdílí jednu sondu (jinak by každé spouštělo vlastní ffmpeg -version).
+  if (ffmpegResolving) return ffmpegResolving;
+  const job = resolveFfmpegUncached()
+    .catch(() => null)
+    .then((found) => {
+      if (found) {
+        cachedFfmpeg = found;
+        ffmpegFailedAt = 0;
+      } else {
+        ffmpegFailedAt = Date.now();
+      }
+      return found;
+    })
+    .finally(() => {
+      if (ffmpegResolving === job) ffmpegResolving = null;
+    });
+  ffmpegResolving = job;
+  return job;
+}
 
+async function resolveFfmpegUncached(): Promise<string | null> {
   const fromPath = await resolveFfmpegFromPath();
-  if (fromPath) {
-    cachedFfmpeg = fromPath;
-    return fromPath;
-  }
+  if (fromPath) return fromPath;
 
   for (const candidate of FFMPEG_CANDIDATES) {
     if (isFileCandidate(candidate) && !existsSync(candidate)) continue;
-    if (await probeFfmpeg(candidate)) {
-      cachedFfmpeg = candidate;
-      return candidate;
-    }
+    if (await probeFfmpeg(candidate)) return candidate;
   }
-
-  cachedFfmpeg = null;
   return null;
 }
 
@@ -120,18 +137,29 @@ export async function probeDuration(filepath: string): Promise<number | null> {
     return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
   } catch {
     // ffprobe chybí (např. ffprobe-static nemá arm64) — délku zjistí ffmpeg.
-    const header = await ffmpegStderr(ffmpeg, ["-hide_banner", "-i", filepath]);
+    const header = await ffmpegStderr(ffmpeg, ["-hide_banner", "-threads", "1", "-i", filepath]);
     const fromHeader = parseClock(header.match(/Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)/)?.[1]);
     if (fromHeader) return fromHeader;
 
     // Hlavička bez délky (webm z MediaRecorderu) — dekódovat a vzít poslední time=.
+    // Celé dekódování je CPU zátěž mimo živé vysílání: nízká priorita (nice) a jedno vlákno.
     const decoded = await ffmpegStderr(
-      ffmpeg,
-      ["-hide_banner", "-i", filepath, "-vn", "-f", "null", "-"],
+      await niceFfmpeg(ffmpeg),
+      ["-hide_banner", "-threads", "1", "-i", filepath, "-vn", "-f", "null", "-"],
       120_000,
     );
     const times = [...decoded.matchAll(/time=(\d+:\d+:\d+(?:\.\d+)?)/g)];
     return parseClock(times.at(-1)?.[1]);
+  }
+}
+
+/** ffmpeg s nízkou prioritou (helper z audio-process.ts; dynamicky kvůli cyklické závislosti). Selhání → obyčejný ffmpeg. */
+async function niceFfmpeg(ffmpeg: string): Promise<string> {
+  try {
+    const mod = await import("@/lib/audio-process");
+    return await mod.lowPriorityFfmpeg(ffmpeg);
+  } catch {
+    return ffmpeg;
   }
 }
 

@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { getDownloadsDir } from "@/lib/library";
+import { getDataDir } from "@/lib/library";
 import type { SpotifyTrackMeta } from "@/lib/spotify";
 
 /** Návrh posluchače: písnička, která v rádiu chybí — moderátor ji stáhne. */
@@ -25,7 +25,7 @@ export type SongSuggestion = {
 const MAX_SUGGESTIONS = 200;
 
 function filePath(): string {
-  return path.join(getDownloadsDir(), "suggestions.json");
+  return path.join(getDataDir(), "suggestions.json");
 }
 
 // Zápisy za sebou — dva návrhy naráz si nepřepíšou soubor.
@@ -37,18 +37,38 @@ function serialized<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 async function readAll(): Promise<SongSuggestion[]> {
+  let raw: string;
   try {
-    return JSON.parse(await readFile(filePath(), "utf8")) as SongSuggestion[];
-  } catch {
+    raw = await readFile(filePath(), "utf8");
+  } catch (err) {
+    // Chybějící soubor = prázdný start; jiná chyba (EBUSY, EACCES…) nesmí vést k přepsání souboru prázdnými daty.
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+    throw err;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) throw new Error("není seznam");
+    return parsed as SongSuggestion[];
+  } catch (err) {
+    // Poškozený JSON: odsunout stranou (nic se nesmaže), další zápis začne s čistým souborem.
+    const backup = `${filePath()}.corrupt-${Date.now()}`;
+    await rename(filePath(), backup).catch(() => {});
+    console.error(`[suggestions] poškozený ${path.basename(filePath())} odsunut do ${path.basename(backup)}:`, err);
     return [];
   }
 }
 
 async function writeAll(list: SongSuggestion[]): Promise<void> {
-  await mkdir(path.dirname(filePath()), { recursive: true });
-  const tmp = `${filePath()}.tmp`;
-  await writeFile(tmp, JSON.stringify(list.slice(0, MAX_SUGGESTIONS), null, 2), "utf8");
-  await rename(tmp, filePath());
+  const file = filePath();
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(list.slice(0, MAX_SUGGESTIONS), null, 2), "utf8");
+    await rename(tmp, file);
+  } catch (err) {
+    await unlink(tmp).catch(() => {});
+    throw err;
+  }
 }
 
 /** Návrhy pro studio — nové nahoře, zahozené vynechané. */

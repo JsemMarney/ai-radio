@@ -5,7 +5,7 @@ import http, {
 } from "node:http";
 import { createReadStream } from "node:fs";
 import { unlink } from "node:fs/promises";
-import { once } from "node:events";
+import { pipeline } from "node:stream";
 import { IcyStreamEncoder, icyMetaInterval } from "@/lib/icy-stream";
 import {
   getIcecastListenUrl,
@@ -24,17 +24,23 @@ import { areSongRequestsEnabled } from "@/lib/song-requests";
 import { getRadioEngine, type RadioStatus } from "@/lib/radio-engine";
 import {
   refreshBroadcastLock,
-  releaseBroadcastLock,
   tryAcquireBroadcastLock,
 } from "@/lib/radio-state";
 import { verifyBrokerRequest } from "@/lib/broker-auth";
-import { isTrackId } from "@/lib/library";
+import { deleteLibraryTrack, getDataDir, getDownloadsDir, isTrackId, readTrackInfo } from "@/lib/library";
+import { pruneFailedTracks } from "@/lib/prune";
+import path from "node:path";
 import { verifyMicTicket } from "@/lib/mic-input";
 import { voiceNotePath } from "@/lib/voice-notes";
 import { WsConnection } from "@/lib/ws-lite";
 import type { Duplex } from "node:stream";
 import { getStationConfig } from "@/lib/station-config";
+import { startBackupScheduler } from "@/lib/backup-scheduler";
+import { c, installConsoleFormat, radioLog } from "@/lib/radio-log";
 import { formatBitrateKbps, type StreamFormat } from "@/lib/stream-encoder";
+import { startRadioWatchdog, stopRadioWatchdog } from "@/lib/watchdog";
+import { LISTENER_KEY_HEADER, streamListenerKey } from "@/lib/listener-keys";
+import { noteListenerKey } from "@/lib/listener-stats";
 
 type SseClient = ServerResponse;
 
@@ -78,19 +84,46 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+/** Strop těla požadavku (hlasovka v base64 má jednotky MB) — ochrana paměti. */
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(Buffer.from(c)));
+    let size = 0;
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        req.destroy();
+        reject(new Error("Tělo požadavku je příliš velké."));
+        return;
+      }
+      chunks.push(Buffer.from(c));
+    });
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
     req.on("error", reject);
   });
 }
 
+/** Soubor → odpověď; chyba čtení ani předčasné odpojení klienta nenechá otevřený deskriptor. */
+function pipeFile(file: string, res: ServerResponse, onDone?: () => void): void {
+  pipeline(createReadStream(file), res, () => onDone?.());
+}
+
+/** SSE klient, který nečte (mrtvé spojení bez FIN), by jinak hromadil zprávy v paměti. */
+const SSE_MAX_PENDING = 256 * 1024;
+/** Strop souběžných SSE klientů v broadcasteru (web drží jedno spojení na posluchače). */
+const SSE_MAX_CLIENTS = Number(process.env.RADIO_SSE_MAX) > 0 ? Number(process.env.RADIO_SSE_MAX) + 200 : 1000;
+
 function pushSse(status: ReturnType<ReturnType<typeof getRadioEngine>["getStatus"]>): void {
   const enriched = withStreamMeta(status);
   const payload = `data: ${JSON.stringify(enriched)}\n\n`;
   for (const client of sseClients) {
+    if (client.writableLength > SSE_MAX_PENDING) {
+      sseClients.delete(client);
+      client.destroy();
+      continue;
+    }
     try {
       client.write(payload);
     } catch {
@@ -99,21 +132,68 @@ function pushSse(status: ReturnType<ReturnType<typeof getRadioEngine>["getStatus
   }
 
   const title = getRadioEngine().getIcyTitle();
-  if (title !== lastIcyTitle) {
-    lastIcyTitle = title;
+  const art = getRadioEngine().getIcyArt();
+  if (`${title}|${art}` !== lastIcyTitle) {
+    lastIcyTitle = `${title}|${art}`;
     icecastSource?.setTitle(title);
     for (const client of streamClients) {
       if (client.closed || !client.icy) continue;
-      client.icy.setTitle(title);
+      client.icy.setTitle(title, art);
     }
   }
 }
+
+/** Klient, který nepřevezme data po tuto dobu, se odpojí (zombie / nečtoucí spojení). */
+const STREAM_STALL_MS = Number(process.env.RADIO_STREAM_STALL_MS) > 0 ? Number(process.env.RADIO_STREAM_STALL_MS) : 20_000;
 
 async function writeChunk(res: ServerResponse, chunk: Buffer): Promise<void> {
   if (!res.writable) return;
   const ok = res.write(chunk);
   if (!ok) {
-    await once(res, "drain");
+    // Čekat na "drain" — ale i na "close", jinak by pumpa po odpojení pomalého
+    // klienta visela navždy (drain už nikdy nepřijde). Bez odběru dat > STREAM_STALL_MS → chyba (odpojit).
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("Klient nečte data."));
+      }, STREAM_STALL_MS);
+      const done = () => {
+        cleanup();
+        resolve();
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        res.off("drain", done);
+        res.off("close", done);
+      };
+      res.on("drain", done);
+      res.on("close", done);
+    });
+  }
+}
+
+function isLocalAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  const a = addr.replace(/^::ffff:/, "");
+  return a === "127.0.0.1" || a === "::1" || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a);
+}
+
+/**
+ * Unikátní posluchači za den: klíč od webové vrstvy (hlavička) věříme jen z lokální sítě,
+ * jinak (přímé spojení) se bere IP+UA ze socketu. Do paměti jde jen přesolený otisk.
+ */
+function noteStreamListener(req: IncomingMessage): void {
+  try {
+    const remote = req.socket.remoteAddress;
+    const header = req.headers[LISTENER_KEY_HEADER];
+    const fromProxy = typeof header === "string" && header.length > 0 && header.length <= 128 && isLocalAddress(remote);
+    if (fromProxy) {
+      noteListenerKey(header);
+    } else if (remote && !isLocalAddress(remote)) {
+      noteListenerKey(streamListenerKey(remote, String(req.headers["user-agent"] ?? "")));
+    }
+  } catch {
+    // statistika nesmí shodit stream
   }
 }
 
@@ -137,6 +217,8 @@ function handleStream(
     res.end(`Přesměrování na Icecast: ${listenUrl}`);
     return;
   }
+
+  noteStreamListener(req);
 
   const station = getStationConfig();
   const wantsIcy =
@@ -170,7 +252,7 @@ function handleStream(
   socket?.setTimeout(0);
 
   const icy = wantsIcy ? new IcyStreamEncoder() : null;
-  if (icy) icy.setTitle(engine.getIcyTitle());
+  if (icy) icy.setTitle(engine.getIcyTitle(), engine.getIcyArt());
 
   const client: StreamClient = { res, icy, closed: false };
   streamClients.add(client);
@@ -179,7 +261,7 @@ function handleStream(
   const burstRaw = Number(new URL(req.url ?? "/", "http://x").searchParams.get("burst"));
   const body = engine.subscribe(
     format,
-    Number.isFinite(burstRaw) && burstRaw > 0 ? burstRaw : undefined,
+    Number.isFinite(burstRaw) && burstRaw > 0 ? Math.min(burstRaw, 8) : undefined,
   );
   const reader = body.getReader();
 
@@ -202,9 +284,11 @@ function handleStream(
               await writeChunk(res, buf);
             }
           } catch {
+            // Chyba zápisu / klient nečte > STREAM_STALL_MS → spojení zrušit.
             client.closed = true;
             streamClients.delete(client);
             reader.cancel().catch(() => {});
+            res.destroy();
             return;
           }
         }
@@ -230,6 +314,11 @@ function handleStream(
 }
 
 function handleEvents(_req: IncomingMessage, res: ServerResponse): void {
+  if (sseClients.size >= SSE_MAX_CLIENTS) {
+    res.writeHead(503, { "Retry-After": "30", "Cache-Control": "no-store" });
+    res.end("Příliš mnoho SSE spojení.");
+    return;
+  }
   res.writeHead(200, {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache, no-store",
@@ -238,9 +327,18 @@ function handleEvents(_req: IncomingMessage, res: ServerResponse): void {
   });
 
   sseClients.add(res);
-  res.write(`data: ${JSON.stringify(getRadioEngine().getStatus())}\n\n`);
+  res.write(`data: ${JSON.stringify(withStreamMeta(getRadioEngine().getStatus()))}\n\n`);
 
+  let stuck = 0;
   const keepAlive = setInterval(() => {
+    // Fronta se mezi dvěma keepalive (2× 25 s) nevyprázdnila → klient nečte, odpojit.
+    stuck = res.writableLength > 0 ? stuck + 1 : 0;
+    if (stuck >= 2) {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+      res.destroy();
+      return;
+    }
     try {
       res.write(": keepalive\n\n");
     } catch {
@@ -292,13 +390,18 @@ async function handleRequest(
     return;
   }
 
+  if (req.method === "GET" && url.pathname === "/stream.hi.aac") {
+    handleStream(req, res, "aac-hi");
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/stream.lo.aac") {
     handleStream(req, res, "aac-lo");
     return;
   }
 
   if (req.method === "GET" && url.pathname === "/queue/full") {
-    sendJson(res, 200, { items: await engine.getStudioQueue() });
+    sendJson(res, 200, { items: await engine.getStudioQueue(), now: engine.getNowTempo() });
     return;
   }
 
@@ -309,6 +412,24 @@ async function handleRequest(
 
   if (req.method === "GET" && url.pathname === "/stats") {
     sendJson(res, 200, await engine.getLibraryStats());
+    return;
+  }
+
+  // Zdraví skladby ze studia: povolit / zrušit povolení / znovu zkontrolovat.
+  if (req.method === "POST" && url.pathname === "/stats/health") {
+    try {
+      const body = JSON.parse(await readBody(req)) as { uuid?: string; action?: string };
+      const uuid = body.uuid?.trim();
+      const action = body.action;
+      if (!isTrackId(uuid) || (action !== "allow" && action !== "block" && action !== "recheck")) {
+        sendJson(res, 400, { error: "Chybí uuid nebo akce (allow / block / recheck)." });
+        return;
+      }
+      const out = await engine.trackHealthAction(uuid, action);
+      sendJson(res, out.ok ? 200 : 400, out);
+    } catch {
+      sendJson(res, 400, { error: "Neplatný JSON." });
+    }
     return;
   }
 
@@ -438,13 +559,25 @@ async function handleRequest(
 
   // Studio: kontrola odpovědí, tipů a žebříčku.
   if (req.method === "GET" && url.pathname === "/activities/moderation") {
-    sendJson(res, 200, engine.getActivityModeration());
+    sendJson(
+      res,
+      200,
+      engine.getActivityModeration({
+        limit: url.searchParams.get("limit"),
+        offset: url.searchParams.get("offset"),
+      }),
+    );
     return;
   }
   if (req.method === "POST" && url.pathname === "/activities/moderate") {
     try {
       const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
-      const result = engine.moderateActivity({ target: body.target, id: body.id, hidden: body.hidden });
+      const result = engine.moderateActivity({
+        target: body.target,
+        id: body.id,
+        hidden: body.hidden,
+        action: body.action,
+      });
       sendJson(res, result.ok ? 200 : 400, result);
     } catch {
       sendJson(res, 400, { ok: false, error: "Neplatný JSON." });
@@ -524,7 +657,8 @@ async function handleRequest(
       return;
     }
     res.writeHead(200, { "Content-Type": "audio/mpeg", "Cache-Control": "private, max-age=3600" });
-    createReadStream(file).pipe(res);
+    // pipeline: chyba čtení (soubor mezitím smazán) neshodí proces nezachyceným "error".
+    pipeFile(file, res);
     return;
   }
 
@@ -582,14 +716,47 @@ async function handleRequest(
 
   if (url.pathname === "/ai-dj/now" && req.method === "POST") {
     // Studio: {"quiz":"year"|"artist"} = kvíz na další písničku.
+    // {"focus":"sport"|…} = vstup na zvolené téma.
     let quiz: "year" | "artist" | undefined;
+    let focus: "music" | "vibe" | "time-weather" | "news" | "sport" | "trivia" | "invite" | "chat" | undefined;
+    let draft = false;
     try {
-      const body = JSON.parse((await readBody(req)) || "{}") as { quiz?: unknown };
+      const body = JSON.parse((await readBody(req)) || "{}") as {
+        quiz?: unknown;
+        focus?: unknown;
+        draft?: unknown;
+      };
+      draft = body.draft === true;
       if (body.quiz === "year" || body.quiz === "artist") quiz = body.quiz;
+      if (
+        body.focus === "music" ||
+        body.focus === "vibe" ||
+        body.focus === "time-weather" ||
+        body.focus === "news" ||
+        body.focus === "sport" ||
+        body.focus === "trivia" ||
+        body.focus === "invite" ||
+        body.focus === "chat"
+      )
+        focus = body.focus;
     } catch {
       // prázdné tělo = běžný vstup
     }
-    const result = await engine.aiDjNow({ quiz });
+    const result = await engine.aiDjNow({ quiz, focus, draft });
+    sendJson(res, result.ok ? 200 : 400, result);
+    return;
+  }
+
+  if (url.pathname === "/ai-dj/draft" && req.method === "POST") {
+    // Studio: {"id","lines":[…]} = schválit (upravený) návrh, {"id","discard":true} = zahodit.
+    let body: { id?: unknown; lines?: unknown; discard?: unknown } = {};
+    try {
+      body = JSON.parse((await readBody(req)) || "{}") as typeof body;
+    } catch {
+      sendJson(res, 400, { ok: false, error: "Neplatný požadavek." });
+      return;
+    }
+    const result = await engine.aiDjDraft(body);
     sendJson(res, result.ok ? 200 : 400, result);
     return;
   }
@@ -707,21 +874,11 @@ async function handleRequest(
       Connection: "close",
     });
 
-    const stream = createReadStream(previewPath);
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
+    // pipeline zavře soubor i při odpojení klienta (pipe() by ho nechal otevřený
+    // a na Windows by unlink selhal) a při chybě čtení ukončí odpověď.
+    pipeFile(previewPath, res, () => {
       void unlink(previewPath).catch(() => {});
-    };
-
-    stream.pipe(res);
-    stream.on("error", () => {
-      cleanup();
-      if (!res.headersSent) sendJson(res, 500, { error: "Náhled selhal." });
     });
-    stream.on("close", cleanup);
-    res.on("close", cleanup);
     return;
   }
 
@@ -734,6 +891,7 @@ async function handleRequest(
 }
 
 async function shutdown(): Promise<void> {
+  stopRadioWatchdog();
   if (lockTimer) {
     clearInterval(lockTimer);
     lockTimer = null;
@@ -771,6 +929,9 @@ let micConnection: WsConnection | null = null;
 
 /** Mikrofon moderátora ze studia: WebSocket /mic?t=<vstupenka>. */
 function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+  // HTTP server po "upgrade" odebere ze socketu svůj error listener — ECONNRESET
+  // bez posluchače by byl nezachycená výjimka a shodil proces.
+  socket.on("error", () => socket.destroy());
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   if (url.pathname === "/monitor") {
     handleMonitorUpgrade(url, req, socket, head);
@@ -780,7 +941,7 @@ function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void
     socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
     return;
   }
-  if (!verifyMicTicket(url.searchParams.get("t"))) {
+  if (!verifyMicTicket(url.searchParams.get("t"), "mic")) {
     socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     return;
   }
@@ -802,6 +963,11 @@ function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void
       if (micConnection === conn) micConnection = null;
     },
   });
+  if (!conn) {
+    // Neplatný handshake — mikrofon by jinak zůstal připojený v enginu napořád.
+    engine.detachMic(mic);
+    return;
+  }
   micConnection = conn;
 }
 
@@ -810,7 +976,7 @@ const MONITOR_MAX_PENDING = 64 * 1024;
 
 /** Přímý odposlech mixu pro studio: WebSocket /monitor?t=<vstupenka>, mono PCM s16le 44,1 kHz. */
 function handleMonitorUpgrade(url: URL, req: IncomingMessage, socket: Duplex, head: Buffer): void {
-  if (!verifyMicTicket(url.searchParams.get("t"))) {
+  if (!verifyMicTicket(url.searchParams.get("t"), "monitor")) {
     socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     return;
   }
@@ -829,6 +995,7 @@ function handleMonitorUpgrade(url: URL, req: IncomingMessage, socket: Duplex, he
 
 /** Napojí plné API na existující HTTP server a spustí engine na pozadí. */
 export function attachBroadcasterEngine(server: Server): void {
+  installConsoleFormat();
   httpServer = server;
   server.removeAllListeners("upgrade");
   server.on("upgrade", handleUpgrade);
@@ -839,41 +1006,42 @@ export function attachBroadcasterEngine(server: Server): void {
       sendJson(res, 200, { ok: true, pid: process.pid, booting: false });
       return;
     }
-    void handleRequest(req, res);
+    // Výjimka v enginu (čtení souboru, JSON…) nesmí skončit jako unhandledRejection —
+    // to by v Node ≥15 shodilo celý broadcaster.
+    handleRequest(req, res).catch((error: unknown) => {
+      console.error(`[broadcaster] ${req.method} ${url.pathname} selhal:`, error instanceof Error ? error.message : error);
+      if (res.headersSent) res.destroy();
+      else sendJson(res, 500, { error: "Interní chyba." });
+    });
   });
 
   const port = getStreamPort();
   if (isIcecastEnabled()) {
-    console.log(
-      `[broadcaster] Icecast zapnutý — posluchači: ${getIcecastListenUrl()} (nebo :8788/stream dokud Icecast nestartuje)`,
-    );
+    radioLog("📡", "Icecast zapnutý", `posluchači: ${getIcecastListenUrl()} (do startu Icecastu :8788/stream)`);
   } else {
-    console.log(`[broadcaster] Stream (live)     → http://127.0.0.1:${port}/stream`);
+    radioLog("📡", "Stream (live)", `http://127.0.0.1:${port}/stream`);
   }
-  console.log(`[broadcaster] Status / SSE      → http://127.0.0.1:${port}/events`);
-  console.log(`[broadcaster] Mixer            → MP3 (/stream) + AAC (/stream.aac), crossfade v PCM`);
+  radioLog("📡", "Status / SSE", `http://127.0.0.1:${port}/events`);
 
   const engine = getRadioEngine();
   engine.onStatusChange = pushSse;
 
   const icecastSecretProblem = isIcecastEnabled() ? getIcecastSecretProblem() : null;
   if (icecastSecretProblem) {
-    console.error(`[broadcaster] Icecast vypnut: ${icecastSecretProblem}`);
+    radioLog.err("Icecast vypnut", `${icecastSecretProblem} · stream jede jen přímo z broadcasteru`);
   }
 
   if (isIcecastEnabled() && !icecastSecretProblem) {
     void (async () => {
       const ready = await waitForIcecastReady(15_000);
       if (!ready) {
-        console.warn(
-          "[broadcaster] Icecast neběží — stream přes http://127.0.0.1:8788/stream",
-        );
+        radioLog.warn("Icecast neběží", "stream jede přímo přes http://127.0.0.1:8788/stream");
         return;
       }
       icecastSource = new IcecastSource();
       await icecastSource.start();
-      if (!icecastSource.isConnected) return;
-
+      // Sink se napojí vždy: write() zahazuje data, dokud source není připojený,
+      // a pozdější reconnect (bez limitu pokusů) pak rovnou dostane zvuk.
       detachIcecastSink = engine.attachSink((chunk) => {
         icecastSource?.write(Buffer.from(chunk));
       });
@@ -887,21 +1055,42 @@ export function attachBroadcasterEngine(server: Server): void {
     })();
   }
 
-  console.log("[broadcaster] Načítám knihovnu…");
+  radioLog("⏳", c.dim("Načítám knihovnu a spouštím engine…"));
   void engine
     .start()
     .then(() => {
-      console.log("[broadcaster] Engine běží.");
+      radioLog.ok("Engine běží — vysílám");
+      startBackupScheduler();
+      void runFailedPrune();
     })
     .catch((error: unknown) => {
-      console.error(
-        "[broadcaster] Engine start selhal:",
-        error instanceof Error ? error.message : error,
-      );
-    });
+      // Nevysílá se, ale ne schválně → za 30 s řízený restart (s limitem restartů za hodinu).
+      const msg = error instanceof Error ? error.message : String(error);
+      radioLog.err(`ENGINE NENASTARTOVAL: ${msg.slice(0, 200)}`, "za 30 s zkusím řízený restart procesu");
+      setTimeout(() => {
+        void startRadioWatchdog(engine).restart("start", `engine nenastartoval (${msg})`);
+      }, 30_000).unref();
+    })
+    // Hlídač vysílání (watchdog.ts) — sám nic nedělá, dokud engine nevysílá.
+    .finally(() => startRadioWatchdog(engine));
 }
 
 /** @deprecated použij scripts/broadcaster.ts bootstrap */
+/** Při startu (max 1× / 24 h, vypnutí RADIO_PRUNE_FAILED=0): smaže staré failed skladby bez audia. */
+async function runFailedPrune(): Promise<void> {
+  try {
+    const n = await pruneFailedTracks({
+      libraryDir: getDownloadsDir(),
+      markerFile: path.join(getDataDir(), "prune-failed.json"),
+      readInfo: readTrackInfo,
+      remove: deleteLibraryTrack,
+    });
+    if (n !== null) radioLog("🧹", c.dim(`Úklid failed skladeb: smazáno ${n}`));
+  } catch (err) {
+    console.warn("[prune] úklid failed skladeb selhal:", err);
+  }
+}
+
 export async function startBroadcaster(): Promise<void> {
   console.log("[broadcaster] Spouštím…");
 

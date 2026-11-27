@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
 import type { AiHost } from "@/lib/ai-dj";
 
 /** Pondělí první (hodnoty: 0 = neděle … 6 = sobota). */
@@ -72,15 +73,7 @@ export function HostsWeekTimetable({
   colorOf: (name: string) => string;
 }) {
   const [now, setNow] = useState<Date | null>(null);
-  useEffect(() => {
-    const tick = () => setNow(new Date());
-    const first = setTimeout(tick, 0);
-    const timer = setInterval(tick, 60_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, []);
+  useVisiblePoll(() => setNow(new Date()), 60_000);
 
   const blocks = useMemo(() => dayBlocks(hosts), [hosts]);
 
@@ -109,7 +102,11 @@ export function HostsWeekTimetable({
     return [...sum.entries()];
   }, [blocks]);
 
-  const today = now?.getDay();
+  const today = now
+    ? ({ Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 } as Record<string, number>)[
+        now.toLocaleDateString("en-US", { weekday: "short", timeZone: "Europe/Prague" })
+      ]
+    : undefined;
 
   // Stejné dny po sobě sloučit do jednoho řádku („Po–Pá“, „Každý den“).
   const rows = useMemo(() => {
@@ -128,7 +125,15 @@ export function HostsWeekTimetable({
     if (out.length === 1) out[0]!.label = "Každý den";
     return out;
   }, [blocks]);
-  const nowMin = now ? now.getHours() * 60 + now.getMinutes() : null;
+  const nowMin = now
+    ? (() => {
+        const [h, m] = now
+          .toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Europe/Prague" })
+          .split(":")
+          .map(Number);
+        return (h ?? 0) * 60 + (m ?? 0);
+      })()
+    : null;
 
   if (!totals.length) {
     return <p className="mt-5 text-sm text-[var(--ink-faint)]">Zatím žádné směny — přidej moderátora níže.</p>;

@@ -1,12 +1,16 @@
+import { requireStudio } from "@/lib/studio-guard";
 import { brokerFetch } from "@/lib/radio-broker";
 import { getMidsongConfig } from "@/lib/audio-process";
 import { listTracks, listTracksWithAudio } from "@/lib/library";
 import { getToolVersions } from "@/lib/remaster";
+import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+async function handleGET(request: Request) {
+  const denied = await requireStudio(request);
+  if (denied) return denied;
   const [healthRes, statusRes, tracks, playable, tools] = await Promise.all([
     brokerFetch("/health"),
     brokerFetch("/status"),
@@ -50,3 +54,6 @@ export async function GET() {
     },
   });
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const GET = withStation(handleGET);

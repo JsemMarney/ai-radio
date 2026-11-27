@@ -28,6 +28,8 @@ export class PcmDeck {
     private readonly ffmpegPath: string,
     readonly filepath: string,
     readonly offsetSec = 0,
+    /** Změna tempa beze změny výšky (1 = beze změny). */
+    readonly tempo = 1,
   ) {}
 
   start(): this {
@@ -36,6 +38,7 @@ export class PcmDeck {
     args.push(
       "-i", this.filepath,
       "-vn",
+      ...(Math.abs(this.tempo - 1) > 0.0005 ? ["-af", `atempo=${this.tempo.toFixed(5)}`] : []),
       "-f", "s16le",
       "-acodec", "pcm_s16le",
       "-ar", String(SAMPLE_RATE),

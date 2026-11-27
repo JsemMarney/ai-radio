@@ -1,7 +1,11 @@
 import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import { readTrackInfo, writeTrackInfo } from "@/lib/library";
+import { getTrackDir as trackDirOf, readTrackInfo, updateTrackInfo } from "@/lib/library";
+import { withFileLock } from "@/lib/file-lock";
+import { radioLog } from "@/lib/radio-log";
+import { detectEnergyFeatures, energyScore, ENERGY_VERSION } from "@/lib/energy";
+import { detectTempo, keyClash, TEMPO_VERSION, type TempoInfo } from "@/lib/tempo";
 
 /**
  * Analýza skladby pro mix — jeden průchod ffmpeg:
@@ -24,12 +28,21 @@ export type MixAnalysis = {
   outroAt: number;
   /** Kdy fade-out klesne zhruba na polovinu — ideální start další skladby. */
   mixAt: number;
+  /** Tempo a dobové mřížka (undefined = ještě nezjištěno, null = nejde zjistit). */
+  tempo?: TempoInfo | null;
+  /** Skutečná energie 1–5 ze zvuku (undefined = ještě nespočítáno, null = nejde). Viz energy.ts. */
+  energy?: number | null;
+  energyV?: number;
 };
 
 // 2: + startAt (úvodní ticho)
 const VERSION = 2;
 const WINDOW_SEC = 0.1;
 const ANALYSIS_RATE = 4000;
+/** Jeden průchod ffmpeg (dekód celé skladby) — i hodinový mix trvá desítky sekund. */
+const ANALYSIS_TIMEOUT_MS = 10 * 60_000;
+/** Strop paměťové cache (klíč = cesta + velikost; po remasteru zůstávaly staré klíče). */
+const MEMORY_CACHE_MAX = 5000;
 
 export function getTargetLufs(): number {
   const raw = Number(process.env.RADIO_TARGET_LUFS ?? -16);
@@ -147,8 +160,14 @@ function runAnalysis(
     proc.stderr.on("data", (c: Buffer) => {
       stderr = (stderr + c.toString()).slice(-6000);
     });
-    proc.on("error", reject);
+    // Zaseknutý ffmpeg (vadný soubor, síťový disk) by jinak visel navždy i s promisem.
+    const timer = setTimeout(() => proc.kill("SIGKILL"), ANALYSIS_TIMEOUT_MS);
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
     proc.on("close", (code) => {
+      clearTimeout(timer);
       if (code !== 0) {
         reject(new Error(`ffmpeg analýza skončila s kódem ${code}`));
         return;
@@ -165,6 +184,15 @@ function runAnalysis(
 }
 
 const memoryCache = new Map<string, MixAnalysis>();
+
+function cacheSet(key: string, analysis: MixAnalysis): void {
+  memoryCache.delete(key);
+  if (memoryCache.size >= MEMORY_CACHE_MAX) {
+    const oldest = memoryCache.keys().next().value;
+    if (oldest !== undefined) memoryCache.delete(oldest);
+  }
+  memoryCache.set(key, analysis);
+}
 
 /**
  * Vrátí analýzu z cache (info.json skladby / paměť), nebo ji spočítá.
@@ -183,10 +211,58 @@ export async function getMixAnalysis(
   const mem = memoryCache.get(key);
   if (mem) return mem;
 
+  if (uuid) {
+    // Hotová analýza v info.json (spočítal ji kdokoli — i druhá stanice nad sdílenou knihovnou).
+    const pre = (await readTrackInfo(uuid))?.mixAnalysis;
+    if (
+      pre &&
+      pre.v === VERSION &&
+      pre.file === file &&
+      pre.size === st.size &&
+      pre.tempo !== undefined &&
+      !(pre.tempo && pre.tempo.v !== TEMPO_VERSION) &&
+      pre.energy !== undefined &&
+      pre.energyV === ENERGY_VERSION
+    ) {
+      cacheSet(key, pre);
+      return pre;
+    }
+    // Počítá jen jeden proces; druhý počká na zámek a vezme výsledek z info.json (2 vCPU, dva broadcastery).
+    const res = await withFileLock(
+      path.join(trackDirOf(uuid), ".analysis.lock"),
+      () => analyzeUnlocked(ffmpegPath, filepath, uuid, st.size, file, key),
+      { staleMs: 60_000, waitMs: 120_000, onTimeout: "run" },
+    );
+    return res ?? null;
+  }
+  return analyzeUnlocked(ffmpegPath, filepath, uuid, st.size, file, key);
+}
+
+async function analyzeUnlocked(
+  ffmpegPath: string,
+  filepath: string,
+  uuid: string | undefined,
+  size: number,
+  file: string,
+  key: string,
+): Promise<MixAnalysis | null> {
+  const st = { size };
   const info = uuid ? await readTrackInfo(uuid) : null;
   const stored = info?.mixAnalysis;
   if (stored && stored.v === VERSION && stored.file === file && stored.size === st.size) {
-    memoryCache.set(key, stored);
+    // Starší analýza bez tempa: dopočítat jen tempo (rychlé), zbytek zůstává.
+    const needTempo = stored.tempo === undefined || (stored.tempo && stored.tempo.v !== TEMPO_VERSION);
+    const needEnergy = stored.energy === undefined || stored.energyV !== ENERGY_VERSION;
+    if (needTempo || needEnergy) {
+      const tempo = needTempo ? await detectTempo(ffmpegPath, filepath, stored.playEnd).catch(() => null) : stored.tempo;
+      const energy = needEnergy ? await computeEnergy(ffmpegPath, filepath, stored.playEnd) : stored.energy;
+      const upgraded: MixAnalysis = { ...stored, tempo, energy, energyV: ENERGY_VERSION };
+      cacheSet(key, upgraded);
+      // Jen pole mixAnalysis (zámek + čtení těsně před zápisem) — nic cizího se nepřepíše.
+      if (uuid) await updateTrackInfo(uuid, { mixAnalysis: upgraded });
+      return upgraded;
+    }
+    cacheSet(key, stored);
     return stored;
   }
 
@@ -199,16 +275,16 @@ export async function getMixAnalysis(
       lufs,
       ...computeCues(windowsDb),
     };
-    memoryCache.set(key, analysis);
-    if (uuid) {
-      const fresh = await readTrackInfo(uuid);
-      if (fresh) await writeTrackInfo({ ...fresh, mixAnalysis: analysis });
-    }
+    analysis.tempo = await detectTempo(ffmpegPath, filepath, analysis.playEnd).catch(() => null);
+    analysis.energy = await computeEnergy(ffmpegPath, filepath, analysis.playEnd);
+    analysis.energyV = ENERGY_VERSION;
+    cacheSet(key, analysis);
+    if (uuid) await updateTrackInfo(uuid, { mixAnalysis: analysis });
     return analysis;
   } catch (err) {
-    console.warn(
-      `[mix] Analýza ${file} selhala:`,
-      err instanceof Error ? err.message : err,
+    radioLog.warn(
+      `Analýza mixu selhala: ${path.basename(file)}`,
+      `${(err instanceof Error ? err.message : String(err)).slice(0, 140)} · skladba hraje bez analýzy`,
     );
     return null;
   }
@@ -280,4 +356,134 @@ export function planTransition(
     fadeInSec: fadeIn(overlap),
     kind: "blend",
   };
+}
+
+export type BeatMix = {
+  /** Kdy (s v souboru A) začne B. */
+  startSec: number;
+  overlapSec: number;
+  fadeInSec: number;
+  bpm: number;
+};
+
+/**
+ * Přechod „na beat“: B se pustí tak, aby její doby padly přesně na doby A,
+ * a přechod trvá celé takty. Vrací null, když tempa nesedí nebo si nejsme jistí
+ * (pak platí běžný přechod). RADIO_BEATMIX=0 vypne.
+ */
+export function planBeatMix(
+  a: Pick<MixAnalysis, "tempo"> | null,
+  b: Pick<MixAnalysis, "tempo"> | null,
+  aDurSec: number,
+  leadSec: number,
+  baseOverlapSec: number,
+): BeatMix | null {
+  if (process.env.RADIO_BEATMIX === "0") return null;
+  const ta = a?.tempo;
+  const tb = b?.tempo;
+  if (!ta || !tb || ta.conf < 1.5 || tb.conf < 1.5) return null;
+  let diff = Math.abs(ta.bpm - tb.bpm) / Math.max(ta.bpm, tb.bpm);
+  // Přechod přes oktávu (tempo ≈ 2:1, např. 75 a 150 BPM): rychlejší skladba má dvakrát hustší doby.
+  // Společná mřížka jsou TAKTY A (viz níže) — mřížka po dobách by nerozlišila, jestli pomalá doba
+  // padne na „dobu“ nebo „a“ rychlé skladby, proto oktáva vyžaduje jistý takt obou skladeb.
+  // Tolerance: ≤3 % od přesného dvojnásobku. RADIO_BEATMIX_OCTAVE=0 vypne.
+  let octave = false;
+  let octaveDev = 0;
+  if (diff > 0.03) {
+    if (process.env.RADIO_BEATMIX_OCTAVE === "0") return null;
+    const hi = Math.max(ta.bpm, tb.bpm);
+    const lo = Math.min(ta.bpm, tb.bpm);
+    octaveDev = Math.abs(hi / lo / 2 - 1);
+    if (octaveDev > 0.03) return null;
+    octave = true;
+    diff = octaveDev;
+  }
+  const T = 60 / ta.bpm;
+  const MAX = 12;
+  let beats = Math.max(8, Math.round(baseOverlapSec / T / 4) * 4);
+  while (beats > 8 && beats * T > MAX) beats -= 4;
+  // Rozdíl tempa se za přechod nasčítá: nejvýš čtvrt doby posunu (u oktávy čtvrt doby té
+  // rychlejší skladby; počítáno v dobách A, takže je-li A pomalejší, je limit poloviční).
+  const driftLimit = octave && ta.bpm < tb.bpm ? 0.125 : 0.25;
+  if (beats * diff > driftLimit || beats * T > MAX) return null;
+  // Mřížka: celé takty, když si obě skladby jsou svým taktem jisté; jinak aspoň doby.
+  const bars = (ta.barConf ?? 0) >= 1.15 && (tb.barConf ?? 0) >= 1.15 && ta.barAt != null && tb.barAt != null;
+  if (octave && !bars) return null;
+  // Takt A (4 doby A) je mřížka i přes oktávu: B se položí svou první dobou taktu na dobu 1 taktu A
+  // (rychlejší skladba má pak každou druhou dobu na dobách pomalejší, takt na takt nebo na polovinu).
+  const P = bars ? 4 * T : T;
+  const offA = bars ? ta.barAt! : ta.beatAt;
+  const offB = bars ? tb.barAt! : tb.beatAt;
+  const phi = (((offA + leadSec - offB) % P) + P) % P;
+  const ideal = aDurSec - beats * T;
+  const start = phi + Math.round((ideal - phi) / P) * P;
+  const overlap = aDurSec - start;
+  if (start < 8 || overlap < 2.5 || overlap > MAX + P) return null;
+  // Tvrdý nesoulad tónin: dlouhý překryv by ladil falešně.
+  if (keyClash(ta, tb)) return null;
+  return {
+    startSec: start,
+    overlapSec: overlap,
+    fadeInSec: Math.max(1.5, Math.min(overlap * 0.5, 4 * T)),
+    bpm: Math.round(ta.bpm),
+  };
+}
+
+/** Analýza skladby přehrávané `rate`× rychleji (atempo): všechny časy a tempo přepočítat. */
+export function scaleAnalysis(a: MixAnalysis, rate: number): MixAnalysis {
+  const t = (x: number) => x / rate;
+  const tempo = a.tempo
+    ? {
+        ...a.tempo,
+        bpm: Math.round(a.tempo.bpm * rate * 10) / 10,
+        beatAt: t(a.tempo.beatAt),
+        barAt: a.tempo.barAt != null ? t(a.tempo.barAt) : undefined,
+      }
+    : a.tempo;
+  return {
+    ...a,
+    playEnd: t(a.playEnd),
+    startAt: a.startAt != null ? t(a.startAt) : a.startAt,
+    introAt: t(a.introAt),
+    outroAt: t(a.outroAt),
+    mixAt: t(a.mixAt),
+    tempo,
+  };
+}
+
+/**
+ * Hned po importu / remasteru: hlasitost, body mixu, tempo a tónina nové skladby.
+ * Nikdy neshodí import — chyba se jen zaloguje a analýza se doplní při prvním hraní.
+ */
+export async function analyzeAfterImport(uuid: string): Promise<void> {
+  try {
+    const { getTrackDir } = await import("@/lib/library");
+    const { resolveFfmpeg } = await import("@/lib/ffmpeg");
+    const info = await readTrackInfo(uuid);
+    const ffmpeg = await resolveFfmpeg();
+    if (!info || !ffmpeg) return;
+    const file = path.join(getTrackDir(uuid), info.broadcastFile ?? "track.broadcast.mp3");
+    await getMixAnalysis(ffmpeg, file, uuid);
+  } catch (err) {
+    console.warn("[mix] Analýza po importu selhala:", err instanceof Error ? err.message : err);
+  }
+  // Kontrola zdraví souboru (klipování, ticho uprostřed, zkrácení, hlasitost) — nikdy nevyhodí.
+  if (process.env.RADIO_TRACK_HEALTH !== "0") {
+    try {
+      const { checkTrackHealth } = await import("@/lib/track-health");
+      await checkTrackHealth(uuid, { force: true });
+    } catch (err) {
+      console.warn("[health] Kontrola po importu selhala:", err instanceof Error ? err.message : err);
+    }
+  }
+}
+
+/** Energie 1–5 ze zvuku; chyba/krátká skladba → null (rotace pak použije odhad žánru). */
+export async function computeEnergy(ffmpegPath: string, filepath: string, playEnd: number): Promise<number | null> {
+  try {
+    const f = await detectEnergyFeatures(ffmpegPath, filepath, playEnd);
+    return f ? energyScore(f) : null;
+  } catch {
+    return null;
+  }
 }

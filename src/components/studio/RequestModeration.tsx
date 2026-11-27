@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
 import { Cover } from "@/components/player/BroadcastUi";
 import { VoiceNoteControls } from "@/components/studio/VoiceNoteControls";
 import { useRadio } from "@/components/RadioProvider";
@@ -49,14 +50,7 @@ export function RequestModeration() {
   }, []);
 
   // Obnovit hned, když SSE ohlásí nové přání; jinak jednou za chvíli.
-  useEffect(() => {
-    const first = setTimeout(() => void load(), 0);
-    const timer = setInterval(() => void load(), 15_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, [load, moderationPending, playingUuid]);
+  useVisiblePoll(load, 15_000, { resetKey: `${moderationPending}|${playingUuid}` });
 
   async function decide(id: string, approve: boolean) {
     setBusyId(id);

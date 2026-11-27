@@ -1,9 +1,13 @@
+import { requireStudio } from "@/lib/studio-guard";
 import { brokerFetch } from "@/lib/radio-broker";
+import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request) {
+async function handleGET(req: Request) {
+  const denied = await requireStudio(req);
+  if (denied) return denied;
   const url = new URL(req.url);
   const qs = url.searchParams.toString();
   const path = qs ? `/transition-preview?${qs}` : "/transition-preview";
@@ -24,3 +28,6 @@ export async function GET(req: Request) {
     },
   });
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const GET = withStation(handleGET);

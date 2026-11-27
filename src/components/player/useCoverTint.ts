@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { coverUrl } from "@/lib/cover-url";
 
 const FALLBACK = "120 70 200";
 
@@ -55,7 +56,8 @@ export function useCoverTint(src: string | null | undefined): string {
         // obal z cizí domény bez CORS — necháme výchozí barvu
       }
     };
-    img.src = src;
+    // Na průměrnou barvu stačí nejmenší obal (64 px WebP z vlastní proxy, bez CORS starostí).
+    img.src = coverUrl(src, 64);
     return () => {
       cancelled = true;
     };

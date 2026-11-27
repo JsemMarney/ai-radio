@@ -12,6 +12,10 @@ import {
 } from "@/lib/icecast-config";
 import { getStationConfig } from "@/lib/station-config";
 import { getStreamBitrate } from "@/lib/ffmpeg";
+import { icecastReconnectDelayMs, shouldLogIcecastFail } from "@/lib/resilience";
+
+/** Max. fronta pro Icecast (~1 MB ≈ 40 s při 192 kbps) — víc = zahazovat nejstarší. */
+const MAX_QUEUED_BYTES = 1024 * 1024;
 
 /** Posílá MP3 z RadioEngine do Icecast mountu (SOURCE / ICE/1.0). */
 export class IcecastSource {
@@ -24,6 +28,7 @@ export class IcecastSource {
   private currentTitle = "";
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private writeQueue: Buffer[] = [];
+  private queuedBytes = 0;
   private draining = false;
   private warnedOnce = false;
   private failCount = 0;
@@ -65,6 +70,8 @@ export class IcecastSource {
       this.restartTimer = null;
     }
     this.writeQueue = [];
+    this.queuedBytes = 0;
+    this.draining = false;
     this.connected = false;
     const socket = this.socket;
     this.socket = null;
@@ -77,6 +84,12 @@ export class IcecastSource {
 
   private enqueueWrite(chunk: Buffer): void {
     this.writeQueue.push(chunk);
+    this.queuedBytes += chunk.length;
+    // Icecast nečte (zaseknutý / přetížený) — fronta nesmí růst donekonečna.
+    // Zahazují se nejstarší celé bloky rámců (zarovnání MP3 zůstává).
+    while (this.queuedBytes > MAX_QUEUED_BYTES && this.writeQueue.length > 1) {
+      this.queuedBytes -= this.writeQueue.shift()!.length;
+    }
     if (!this.draining) this.flushWrites();
   }
 
@@ -86,9 +99,13 @@ export class IcecastSource {
 
     this.draining = true;
     while (this.writeQueue.length > 0) {
-      const chunk = this.writeQueue[0];
+      const chunk = this.writeQueue[0]!;
       try {
         const ok = socket.write(chunk);
+        // write() data přijal i při false (jen je ve vnitřním bufferu) — vyřadit hned,
+        // jinak by se po "drain" poslal stejný blok znovu (zdvojené MP3 rámce = škrtnutí).
+        this.writeQueue.shift();
+        this.queuedBytes -= chunk.length;
         if (!ok) {
           socket.once("drain", () => {
             this.draining = false;
@@ -96,7 +113,6 @@ export class IcecastSource {
           });
           return;
         }
-        this.writeQueue.shift();
       } catch {
         this.handleDisconnect();
         this.draining = false;
@@ -140,8 +156,13 @@ export class IcecastSource {
           this.warnOnce(
             "Icecast neběží — stream jede přes :8788/stream. Zapni Icecast nebo nastav ICECAST_ENABLED=0.",
           );
+        } else if (shouldLogIcecastFail(this.failCount)) {
+          console.warn(
+            `[icecast-source] Icecast stále nedostupný (${this.failCount}. pokus) — zkouším dál po ${Math.round(icecastReconnectDelayMs(this.failCount) / 1000)} s.`,
+          );
         }
-        if (!this.stopping && this.failCount < 20) {
+        // Bez limitu pokusů — po delším výpadku Icecastu se source sám připojí zpět (backoff max. 60 s).
+        if (!this.stopping) {
           this.scheduleReconnect();
         }
         resolve();
@@ -209,15 +230,17 @@ export class IcecastSource {
     this.socket?.destroy();
     this.socket = null;
     this.writeQueue = [];
+    this.queuedBytes = 0;
+    this.draining = false;
 
-    if (!this.stopping && this.failCount < 20) {
+    if (!this.stopping) {
       this.scheduleReconnect();
     }
   }
 
   private scheduleReconnect(): void {
     if (this.stopping || this.restartTimer) return;
-    const delay = Math.min(60_000, 5_000 * Math.max(1, this.failCount));
+    const delay = icecastReconnectDelayMs(this.failCount);
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
       void this.connect();

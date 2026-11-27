@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<audio id="a" preload="none"></audio>
+<script>
+  const a = document.getElementById('a');
+  let url = '', want = false, retry = null;
+
+  function start() {
+    clearTimeout(retry);
+    if (!want) return;
+    // cache-bust, aby se stream nikdy nenacetl ze stare pozice
+    a.src = url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
+    a.play().catch(() => { retry = setTimeout(start, 3000); });
+  }
+  function stop() {
+    clearTimeout(retry);
+    a.pause();
+    a.removeAttribute('src');
+    a.load();
+  }
+  // Pad spojeni (restart radia, sit) = zkus znovu.
+  a.addEventListener('error', () => { if (want) retry = setTimeout(start, 3000); });
+  a.addEventListener('stalled', () => { if (want) retry = setTimeout(start, 5000); });
+  a.addEventListener('ended', () => { if (want) retry = setTimeout(start, 2000); });
+
+  window.addEventListener('message', (e) => {
+    const d = e.data || {};
+    if (d.type === 'play') { url = d.url; want = true; a.volume = d.volume; start(); }
+    else if (d.type === 'stop') { want = false; stop(); }
+    else if (d.type === 'volume') { a.volume = Math.max(0, Math.min(1, d.volume)); }
+  });
+</script>

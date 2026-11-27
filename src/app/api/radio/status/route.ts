@@ -1,9 +1,10 @@
 import { brokerFetch } from "@/lib/radio-broker";
+import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+async function handleGET() {
   const res = await brokerFetch("/status");
   if (!res.ok) {
     return Response.json({
@@ -24,3 +25,6 @@ export async function GET() {
     streamUrl: "/api/radio/stream",
   });
 }
+
+// Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.
+export const GET = withStation(handleGET);

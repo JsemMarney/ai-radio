@@ -1,0 +1,16 @@
+/* Embed widget: respektuje barevné schéma hostitele (světlé → přepíše tmavé proměnné). */
+:root:has(.embed-root) body {
+  background: var(--bg-deep);
+}
+@media (prefers-color-scheme: light) {
+  :root:has(.embed-root) {
+    --bg-deep: #faf6f3;
+    --bg-panel: #ffffff;
+    --ink: #1d1514;
+    --ink-muted: #5f5350;
+    --ink-faint: #8c807c;
+    --line: rgba(29, 21, 20, 0.1);
+    --line-strong: rgba(29, 21, 20, 0.22);
+    color-scheme: light;
+  }
+}
