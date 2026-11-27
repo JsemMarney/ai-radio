@@ -1573,7 +1573,10 @@ function LibraryTab({
             accent={(stationsInfo.stationReady ?? hereCount) === 0}
           />
         ) : (
-          <Figure value={String(library.length)} label="skladeb" />
+          <Figure
+            value={String(hereCount)}
+            label={library.length > hereCount ? `skladeb · ${library.length - hereCount} mimo rotaci` : "skladeb"}
+          />
         )}
         <Figure
           value={stats ? stats.libraryHours.toFixed(1).replace(".", ",") : "–"}
