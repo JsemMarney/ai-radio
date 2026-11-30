@@ -134,6 +134,8 @@ function childEnv(baseEnv, station, multi) {
   return {
     ...baseEnv,
     STATION_ID: station.id,
+    // Bez DeprecationWarning z knihoven (např. DEP0180) — jen šum v konzoli.
+    NODE_OPTIONS: `${baseEnv.NODE_OPTIONS ? baseEnv.NODE_OPTIONS + " " : ""}--no-deprecation`,
     ...(station.isDefault ? {} : { [`RADIO_STREAM_PORT_${envKey(station.id)}`]: String(station.port) }),
   };
 }
@@ -275,7 +277,16 @@ function createSupervisor(o) {
     restarts: 0,
     timer: null,
   }));
-  const labelOf = (st) => (multi ? `[radio:${st.id}]` : "Broadcaster");
+  // Víc stanic: štítek [miss] / [barz] zarovnaný a v barvě stanice (NO_COLOR = bez barev), ať je konzole čitelná.
+  const idWidth = Math.max(...stations.map((s) => String(s.id).length));
+  const COLORS = ["1;36", "1;35", "1;33", "1;32"];
+  const labelOf = (st) => {
+    if (!multi) return "Broadcaster";
+    const tag = `[${String(st.id).padEnd(idWidth)}]`;
+    if (process.env.NO_COLOR) return tag;
+    const i = Math.max(0, stations.findIndex((s) => s.id === st.id));
+    return `[${COLORS[i % COLORS.length]}m${tag}[0m`;
+  };
 
   function startOne(radio) {
     if (stopping) return;

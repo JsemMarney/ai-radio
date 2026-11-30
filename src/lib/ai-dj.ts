@@ -1133,7 +1133,11 @@ const NVIDIA_MODELS = [
 
 /** Text, který není čeština: cizí písma (azbuka, řečtina, CJK…) nebo skoro žádná písmena. */
 export function looksGarbled(text: string, source = ""): boolean {
-  const t = text.replace(/\[[^\]]{1,24}\]/g, "").trim();
+  // UUID (odpověď s JSON pro žánry) nejsou písmena — bez toho by se správná odpověď brala za nesmysl.
+  const t = text
+    .replace(/\[[^\]]{1,24}\]/g, "")
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "")
+    .trim();
   // Znaky z podkladů (název písničky azbukou…) se nepočítají.
   const known = new Set(source);
   const foreign = (t.match(/[^\p{Script=Latin}\p{N}\p{P}\p{Z}\p{S}\s]/gu) ?? []).filter(
@@ -1190,6 +1194,16 @@ const geminiLimit = (name: string, def: number) => {
 };
 const pacificDay = (t = Date.now()) => new Date(t - 8 * 3600_000).toISOString().slice(0, 10);
 /** Smí se Gemini model teď zavolat? Vrací důvod odmítnutí, nebo null. */
+/** „5× nesmyslný text · 1× HTTP 410“ — jeden řádek místo varování za každý model. */
+function summarizeModelErrors(errors: string[]): string {
+  const by = new Map<string, number>();
+  for (const e of errors) {
+    const reason = e.replace(/^[^:]*:s*/, "").replace(/s*[({[].*$/, "").replace(/{.*$/, "").trim().slice(0, 40) || "chyba";
+    by.set(reason, (by.get(reason) ?? 0) + 1);
+  }
+  return `předtím selhalo: ${[...by].map(([r, n]) => `${n}× ${r}`).join(" · ")}`;
+}
+
 function geminiGate(model: string, now = Date.now()): string | null {
   const u = geminiUse.get(model);
   if (!u) return null;
@@ -6438,15 +6452,14 @@ export class AiDj {
       try {
         const text = await this.nvidiaChat(model, prompt, timeoutMs, system);
         if (text.trim()) {
-          if (this.nvidiaWorking !== model)
-            radioLog("🤖", c.cyan(`AI píše přes ${model}`), errors.length ? "předchozí model selhal" : undefined);
+          if (this.nvidiaWorking !== model || errors.length)
+            radioLog("🤖", c.cyan(`AI píše přes ${model}`), errors.length ? summarizeModelErrors(errors) : undefined);
           this.nvidiaWorking = model;
           this.trace.model = model;
           return text;
         }
         errors.push(`${model}: prázdná odpověď`);
         this.trace.switched.push(`${model}: prázdná odpověď`);
-        radioLog.warn(`AI model ${model} vrátil prázdnou odpověď`, "zkouším další model");
       } catch (err) {
         const msg =
           err instanceof Error && err.name === "TimeoutError"
@@ -6457,7 +6470,6 @@ export class AiDj {
         errors.push(`${model}: ${msg}`);
         this.trace.switched.push(`${model}: ${msg.slice(0, 60)}`);
         if (model.startsWith(GEMINI_PREFIX) && /HTTP 429/.test(msg)) geminiBlock(model, msg);
-        radioLog.warn(`AI model ${model} selhal: ${msg.slice(0, 120)}`, "zkouším další model");
       }
       if (this.nvidiaWorking === model) this.nvidiaWorking = null;
     }
