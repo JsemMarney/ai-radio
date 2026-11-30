@@ -363,6 +363,30 @@ export function validateCoverSource(u: string | null): { ok: true; url: string }
   return { ok: true, url: norm.href };
 }
 
+const warmed = new Set<string>();
+
+/**
+ * Obal další skladby se do cache na disku připraví dřív, než o něj posluchači požádají
+ * (první načtení stahuje originál a převádí ho na WebP — to je to, co se u změny skladby projevilo zpožděním).
+ * Volá ho engine při plánování další skladby; šířky jako velký obal v přehrávači (COVER_LG_WIDTHS).
+ */
+export function warmCover(src: string | null | undefined): void {
+  if (!src || warmed.has(src)) return;
+  const v = validateCoverSource(src);
+  if (!v.ok) return;
+  if (warmed.size > 300) warmed.clear();
+  warmed.add(src);
+  void (async () => {
+    for (const w of [160, 320, 640] as const) {
+      try {
+        await getCover(v.url, w);
+      } catch {
+        // nevadí — posluchač si obal stáhne sám
+      }
+    }
+  })();
+}
+
 export async function getCover(u: string, w: CoverWidth): Promise<CoverResult> {
   const key = cacheKey(u, w);
   const file = cachePath(key, w);

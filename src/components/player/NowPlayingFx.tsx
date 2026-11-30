@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Cover } from "./BroadcastUi";
-import { coverUrl } from "@/lib/cover-url";
+import { COVER_LG_SIZES, COVER_LG_WIDTHS, coverSrcSetWidths, coverUrl } from "@/lib/cover-url";
 
 function reducedMotion(): boolean {
   return typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -38,6 +38,13 @@ export function FlipCover({ src, className = "" }: { src: string; className?: st
     const img = new Image();
     img.onload = apply;
     img.onerror = apply;
+    // Přednačíst přesně tu variantu, kterou pak vybere <Cover> (srcset + sizes), jinak by se po otočení
+    // stahovala jiná šířka (např. 640 na retině) a obal by naskočil se zpožděním.
+    const set = coverSrcSetWidths(src, COVER_LG_WIDTHS);
+    if (set) {
+      img.sizes = COVER_LG_SIZES;
+      img.srcset = set;
+    }
     img.src = coverUrl(src, 320);
     // Záložní logo se po skutečném obalu neukazuje hned — přechodně chybějící data by obal zbytečně přetočila.
     // Logo kterékoli stanice (/brand/logo.svg, /brand/<id>/logo.svg).

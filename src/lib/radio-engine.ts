@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { warmCover } from "@/lib/cover-cache";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -4370,6 +4371,7 @@ export class RadioEngine implements WatchdogTarget {
       if (dj?.outroSec && dj.forUuid === nxt.uuid) how.push("hlas přes přechod");
       const l = nextLine({ artist: nxt.meta.artist, title: nxt.meta.title, how: how.join(", "), source: nxt.source });
       radioLog("⏭", l.text, l.detail);
+      warmCover(nxt.meta.thumbnail);
     } catch {
       // konzole nesmí zdržet vysílání
     }
