@@ -117,9 +117,11 @@ async function resolveYtDlp(): Promise<string> {
   for (const candidate of YTDLP_CANDIDATES) {
     if (candidate === "yt-dlp") {
       try {
-        await execFileAsync(candidate, ["--version"], { timeout: 8000 });
+        await execFileAsync(candidate, ["--version"], { timeout: 20_000 });
         return candidate;
-      } catch {
+      } catch (err) {
+        // Pomalý start Pythonu při plném CPU (timeout) neznamená, že yt-dlp chybí — jen ENOENT.
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return candidate;
         continue;
       }
     }

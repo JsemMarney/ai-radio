@@ -126,5 +126,52 @@
         }
       ]
     }
+  },
+  {
+    "id": "northstar",
+    "name": "NORTHSTAR FM",
+    "tagline": "Follow the music home.",
+    "shortName": "NORTHSTAR",
+    "description": "NORTHSTAR FM — Christmas radio for December. Classic carols and modern holiday hits, all month long.",
+    "logoUrl": "/brand/northstar/logo.svg",
+    "genre": "christmas",
+    "colors": {
+      "accent": "#c8102e",
+      "accentSoft": "#ff6b7a",
+      "accent2": "#e8b04a",
+      "bg": "#0a1f14",
+      "bgMid": "#0f2a1b",
+      "bgPanel": "#153523",
+      "bgElevated": "#1d4430"
+    },
+    "library": "shared",
+    "dataDir": "stations/northstar/data",
+    "streamPort": 8790,
+    "dj": {
+      "style": "Teplý, klidný a útulný tón vánočního rádia. Žádné přehnané nadšení, krátce a srozumitelně. Mluví se česky; značka a slogan jsou anglicky.",
+      "imaging": [
+        "This is NORTHSTAR FM.",
+        "NORTHSTAR FM — follow the music home."
+      ],
+      "shows": [
+        {
+          "name": "Winter Mornings",
+          "from": "06:00",
+          "to": "14:00"
+        },
+        {
+          "name": "Evening Lights",
+          "from": "14:00",
+          "to": "22:00"
+        },
+        {
+          "name": "Silent Night Shift",
+          "from": "22:00",
+          "to": "06:00"
+        }
+      ],
+      "genreRules": "Hraje se vánoční hudba: klasické koledy i moderní vánoční hity. Fakta o interpretech jen z podkladů."
+    },
+    "manualOnly": true
   }
 ]

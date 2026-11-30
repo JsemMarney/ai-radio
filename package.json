@@ -32,7 +32,9 @@
     "test:perf-b": "tsx scripts/test-perf-wave-b.ts",
     "test:config-d": "tsx scripts/test-config-wave-d.ts",
     "test:cleanup-f": "tsx scripts/test-cleanup-wave-f.ts",
-    "test:visible-poll": "tsx scripts/test-visible-poll.ts"
+    "test:visible-poll": "tsx scripts/test-visible-poll.ts",
+    "test:import-playlist": "tsx scripts/test-import-playlist.ts",
+    "import-playlist": "tsx scripts/import-playlist.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.3.0",

@@ -155,6 +155,7 @@ export function stationAllows(stationId: string, track: FilterableTrack, ctx: Fi
   if (!station) return false;
   const manual = manualStations(track.stations);
   if (manual) return manual.includes(station.id);
+  if (station.manualOnly) return false; // tematická stanice: jen ručně přiřazené skladby
   return filterAllowsTags(station.genres, trackGenreTags(track, ctx.aiGenre, ctx.artistIndex).tags);
 }
 

@@ -110,6 +110,8 @@ export type Station = {
   /** Volitelný nápis (SVG) místo textového názvu v hlavičce. */
   wordmarkUrl?: string;
   genre: string;
+  /** Hraje jen ručně přiřazené skladby (info.json `stations`), nikdy automaticky podle žánru (tematické stanice). */
+  manualOnly?: boolean;
   isDefault: boolean;
   colors: StationColors;
   /**
@@ -389,6 +391,7 @@ function loadRegistry(): Registry {
       libraryDirRel,
       sharedLibrary,
       genres: parseGenreFilter(s.genres),
+      manualOnly: s.manualOnly === true,
       dataDirRel,
       streamPort: port,
       dj: parseDj(s.dj),

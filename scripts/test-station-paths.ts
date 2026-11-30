@@ -1,6 +1,7 @@
 /** Adresy stanic (/barz/player …) a rezervovaná id. Spuštění: npm run test:station-paths */
 import { RESERVED_STATION_IDS, isMultiStation, stationFromPath, listStations } from "../src/lib/stations";
 import { stationPath } from "../src/lib/station-metadata";
+import { stationAllows } from "../src/lib/station-filter";
 
 let fail = 0;
 const ok = (c: boolean, m: string) => {
@@ -23,5 +24,12 @@ ok(["api", "player", "studio", "embed", "privacy", "terms", "dev", "brand", "ico
 ok(ids.every((i) => !RESERVED_STATION_IDS.has(i)), "žádná stanice nemá rezervované id");
 ok(stationPath("/player", other) === `/${other}/player`, "canonical / sdílení = /<id>/player");
 ok(stationPath("/player", ids[0]!) === "/player", "výchozí stanice = čistý /player");
+// Tematická stanice (manualOnly): bez ručního přiřazení nehraje nic, s přiřazením jen tu skladbu.
+if (ids.includes("northstar")) {
+  const plain = { uuid: "test", title: "x", artist: "y" };
+  ok(!stationAllows("northstar", plain), "northstar: neoznačená skladba nehraje");
+  ok(stationAllows("northstar", { ...plain, stations: ["northstar"] }), "northstar: ručně přiřazená hraje");
+  ok(stationAllows("miss", plain), "miss: neoznačená skladba hraje");
+}
 console.log(fail ? `\n${fail} selhalo` : "\nVše prošlo");
 process.exit(fail ? 1 : 0);

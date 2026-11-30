@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+<!-- NORTHSTAR FM znak: zlatá osmicípá hvězda (bez pozadí). -->
+<circle cx="256" cy="256" r="214" stroke="#C8102E" stroke-width="8"/>
+<polygon points="256.0,78.0 269.8,222.7 329.5,182.5 289.3,242.2 434.0,256.0 289.3,269.8 329.5,329.5 269.8,289.3 256.0,434.0 242.2,289.3 182.5,329.5 222.7,269.8 78.0,256.0 222.7,242.2 182.5,182.5 242.2,222.7" fill="#E8B04A"/>
+<circle cx="256" cy="256" r="22" fill="#0A1F14"/>
+</svg>

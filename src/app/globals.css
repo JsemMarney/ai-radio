@@ -362,3 +362,226 @@ html[data-station="barz"] .btn-glow:hover {
 html[data-station="barz"] .btn-glow:active {
   background: #6d28d9;
 }
+
+/* ---- NORTHSTAR FM (vánoční rádio): jen html[data-station="northstar"]; ostatní stanice beze změny. ---- */
+/* Vánoční červené tlačítko s bílým textem (kontrast #c8102e / bílá ≈ 5,9:1). */
+html[data-station="northstar"] .btn-glow {
+  background: #c8102e;
+  color: #fff;
+}
+html[data-station="northstar"] .btn-glow:hover {
+  background: #d92a45;
+}
+html[data-station="northstar"] .btn-glow:active {
+  background: #a50d26;
+}
+
+/* Tenká červeno-zlatá linka pod hlavičkou přehrávače. */
+html[data-station="northstar"] header.sticky {
+  border-bottom-color: rgba(200, 16, 46, 0.5);
+}
+html[data-station="northstar"] header.sticky::after {
+  content: "";
+  position: absolute;
+  left: 8%;
+  right: 8%;
+  bottom: -1px;
+  height: 1px;
+  background: repeating-linear-gradient(90deg, #c8102e 0 10px, transparent 10px 16px, #e8b04a 16px 20px, transparent 20px 26px);
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+/* ---- Sníh na všech přehrávačích (a právních stránkách): dvě vrstvy, jen transform/translate. ---- */
+/* Vzdálené vločky: drobné, pomalé. Blízké: větší, rychlejší, výraznější. Dvě kopie teček o 100vh výš dělají smyčku bez švu. */
+@keyframes snow-fall {
+  from { transform: translateY(0); }
+  to { transform: translateY(100vh); }
+}
+@keyframes snow-sway {
+  from { translate: -14px 0; }
+  to { translate: 14px 0; }
+}
+.ambient::before,
+.ambient::after {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 2px;
+  height: 2px;
+  border-radius: 50%;
+  pointer-events: none;
+  z-index: 15; /* nad kartami, pod hlavičkou (z-20) */
+  will-change: transform;
+}
+.ambient::before {
+  opacity: 0.55;
+  box-shadow:
+    0.0vw 92.1vh 0 0px #ffffff,
+    0.0vw -7.9vh 0 0px #ffffff,
+    21.1vw 72.9vh 0 0px #ffffff,
+    21.1vw -27.1vh 0 0px #ffffff,
+    32.9vw 75.2vh 0 1px #ffffff,
+    32.9vw -24.8vh 0 1px #ffffff,
+    54.3vw 68.5vh 0 0px #ffffff,
+    54.3vw -31.5vh 0 0px #ffffff,
+    81.7vw 24.2vh 0 0px #ffffff,
+    81.7vw -75.8vh 0 0px #ffffff,
+    70.8vw 69.8vh 0 0px #ffffff,
+    70.8vw -30.2vh 0 0px #ffffff,
+    68.4vw 46.8vh 0 1px #ffffff,
+    68.4vw -53.2vh 0 1px #ffffff,
+    80.7vw 12.3vh 0 0px #ffffff,
+    80.7vw -87.7vh 0 0px #ffffff,
+    92.3vw 68.9vh 0 0px #ffffff,
+    92.3vw -31.1vh 0 0px #ffffff,
+    57.7vw 91.2vh 0 1px #ffffff,
+    57.7vw -8.8vh 0 1px #ffffff,
+    37.2vw 33.5vh 0 1px #ffffff,
+    37.2vw -66.5vh 0 1px #ffffff,
+    33.2vw 15.3vh 0 0px #ffffff,
+    33.2vw -84.7vh 0 0px #ffffff,
+    42.8vw 29.5vh 0 1px #ffffff,
+    42.8vw -70.5vh 0 1px #ffffff,
+    55.7vw 72.9vh 0 1px #ffffff,
+    55.7vw -27.1vh 0 1px #ffffff,
+    5.9vw 27.3vh 0 0px #ffffff,
+    5.9vw -72.7vh 0 0px #ffffff,
+    50.9vw 42.1vh 0 0px #ffffff,
+    50.9vw -57.9vh 0 0px #ffffff,
+    90.9vw 5.5vh 0 0px #ffffff,
+    90.9vw -94.5vh 0 0px #ffffff,
+    34.4vw 66.4vh 0 1px #ffffff,
+    34.4vw -33.6vh 0 1px #ffffff,
+    51.5vw 16.6vh 0 0px #ffffff,
+    51.5vw -83.4vh 0 0px #ffffff,
+    28.4vw 36.4vh 0 0px #ffffff,
+    28.4vw -63.6vh 0 0px #ffffff,
+    33.3vw 53.2vh 0 0px #ffffff,
+    33.3vw -46.8vh 0 0px #ffffff,
+    23.3vw 90.6vh 0 0px #ffffff,
+    23.3vw -9.4vh 0 0px #ffffff,
+    86.3vw 63.5vh 0 0px #ffffff,
+    86.3vw -36.5vh 0 0px #ffffff,
+    51.6vw 50.5vh 0 1px #ffffff,
+    51.6vw -49.5vh 0 1px #ffffff,
+    94.0vw 39.7vh 0 1px #ffffff,
+    94.0vw -60.3vh 0 1px #ffffff,
+    25.1vw 58.7vh 0 0px #ffffff,
+    25.1vw -41.3vh 0 0px #ffffff,
+    33.1vw 39.1vh 0 1px #ffffff,
+    33.1vw -60.9vh 0 1px #ffffff,
+    87.8vw 11.1vh 0 1px #ffffff,
+    87.8vw -88.9vh 0 1px #ffffff,
+    7.8vw 40.7vh 0 0px #ffffff,
+    7.8vw -59.3vh 0 0px #ffffff,
+    7.8vw 99.6vh 0 0px #ffffff,
+    7.8vw -0.4vh 0 0px #ffffff,
+    63.2vw 14.4vh 0 0px #ffffff,
+    63.2vw -85.6vh 0 0px #ffffff,
+    59.3vw 13.8vh 0 1px #ffffff,
+    59.3vw -86.2vh 0 1px #ffffff,
+    88.5vw 89.1vh 0 1px #ffffff,
+    88.5vw -10.9vh 0 1px #ffffff,
+    90.8vw 76.1vh 0 0px #ffffff,
+    90.8vw -23.9vh 0 0px #ffffff,
+    1.0vw 24.8vh 0 0px #ffffff,
+    1.0vw -75.2vh 0 0px #ffffff,
+    0.2vw 61.7vh 0 0px #ffffff,
+    0.2vw -38.3vh 0 0px #ffffff,
+    74.1vw 48.9vh 0 1px #ffffff,
+    74.1vw -51.1vh 0 1px #ffffff,
+    23.8vw 88.2vh 0 0px #ffffff,
+    23.8vw -11.8vh 0 0px #ffffff,
+    37.4vw 89.4vh 0 0px #ffffff,
+    37.4vw -10.6vh 0 0px #ffffff,
+    48.9vw 0.3vh 0 1px #ffffff,
+    48.9vw -99.7vh 0 1px #ffffff,
+    63.7vw 92.2vh 0 0px #ffffff,
+    63.7vw -7.8vh 0 0px #ffffff,
+    90.0vw 18.8vh 0 1px #ffffff,
+    90.0vw -81.2vh 0 1px #ffffff,
+    56.5vw 67.9vh 0 0px #ffffff,
+    56.5vw -32.1vh 0 0px #ffffff,
+    22.3vw 20.9vh 0 0px #ffffff,
+    22.3vw -79.1vh 0 0px #ffffff,
+    5.2vw 76.9vh 0 1px #ffffff,
+    5.2vw -23.1vh 0 1px #ffffff,
+    71.4vw 49.8vh 0 0px #ffffff,
+    71.4vw -50.2vh 0 0px #ffffff,
+    11.0vw 91.9vh 0 0px #ffffff,
+    11.0vw -8.1vh 0 0px #ffffff,
+    68.8vw 89.3vh 0 0px #ffffff,
+    68.8vw -10.7vh 0 0px #ffffff;
+  animation: snow-fall 55s linear infinite, snow-sway 7s ease-in-out infinite alternate;
+}
+.ambient::after {
+  opacity: 0.85;
+  box-shadow:
+    88.3vw 86.1vh 0 2px #ffffff,
+    88.3vw -13.9vh 0 2px #ffffff,
+    95.4vw 76.5vh 0 1px #ffffff,
+    95.4vw -23.5vh 0 1px #ffffff,
+    24.8vw 72.8vh 0 2px #ffffff,
+    24.8vw -27.2vh 0 2px #ffffff,
+    39.8vw 23.5vh 0 1px #ffffff,
+    39.8vw -76.5vh 0 1px #ffffff,
+    88.7vw 55.9vh 0 1px #ffffff,
+    88.7vw -44.1vh 0 1px #ffffff,
+    62.2vw 73.5vh 0 1px #ffffff,
+    62.2vw -26.5vh 0 1px #ffffff,
+    72.5vw 42.3vh 0 1px #ffffff,
+    72.5vw -57.7vh 0 1px #ffffff,
+    31.2vw 98.5vh 0 2px #ffffff,
+    31.2vw -1.5vh 0 2px #ffffff,
+    63.2vw 87.2vh 0 2px #ffffff,
+    63.2vw -12.8vh 0 2px #ffffff,
+    20.0vw 64.5vh 0 1px #ffffff,
+    20.0vw -35.5vh 0 1px #ffffff,
+    49.7vw 55.7vh 0 2px #ffffff,
+    49.7vw -44.3vh 0 2px #ffffff,
+    94.6vw 48.2vh 0 1px #ffffff,
+    94.6vw -51.8vh 0 1px #ffffff,
+    44.7vw 16.6vh 0 1px #ffffff,
+    44.7vw -83.4vh 0 1px #ffffff,
+    52.2vw 56.2vh 0 1px #ffffff,
+    52.2vw -43.8vh 0 1px #ffffff,
+    75.7vw 36.2vh 0 2px #ffffff,
+    75.7vw -63.8vh 0 2px #ffffff,
+    2.6vw 29.9vh 0 1px #ffffff,
+    2.6vw -70.1vh 0 1px #ffffff,
+    20.3vw 72.3vh 0 1px #ffffff,
+    20.3vw -27.7vh 0 1px #ffffff,
+    23.6vw 66.0vh 0 1px #ffffff,
+    23.6vw -34.0vh 0 1px #ffffff,
+    7.5vw 77.3vh 0 2px #ffffff,
+    7.5vw -22.7vh 0 2px #ffffff,
+    91.5vw 91.0vh 0 2px #ffffff,
+    91.5vw -9.0vh 0 2px #ffffff,
+    95.9vw 2.5vh 0 2px #ffffff,
+    95.9vw -97.5vh 0 2px #ffffff,
+    60.1vw 72.4vh 0 2px #ffffff,
+    60.1vw -27.6vh 0 2px #ffffff,
+    3.7vw 13.6vh 0 1px #ffffff,
+    3.7vw -86.4vh 0 1px #ffffff,
+    10.8vw 8.5vh 0 1px #ffffff,
+    10.8vw -91.5vh 0 1px #ffffff,
+    60.5vw 94.6vh 0 1px #ffffff,
+    60.5vw -5.4vh 0 1px #ffffff,
+    13.4vw 20.2vh 0 2px #ffffff,
+    13.4vw -79.8vh 0 2px #ffffff,
+    24.3vw 45.6vh 0 2px #ffffff,
+    24.3vw -54.4vh 0 2px #ffffff,
+    42.3vw 67.4vh 0 2px #ffffff,
+    42.3vw -32.6vh 0 2px #ffffff,
+    39.7vw 41.6vh 0 1px #ffffff,
+    39.7vw -58.4vh 0 1px #ffffff,
+    23.0vw 80.8vh 0 2px #ffffff,
+    23.0vw -19.2vh 0 2px #ffffff;
+  animation: snow-fall 26s linear infinite, snow-sway 5s ease-in-out infinite alternate-reverse;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ambient::before,
+  .ambient::after { display: none; }
+}

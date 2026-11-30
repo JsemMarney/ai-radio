@@ -30,6 +30,21 @@
       ],
       "port": 8787,
       "url": "http://127.0.0.1:8787"
+    },
+    {
+      "name": "northstar-dev",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "concurrently",
+        "-n",
+        "web,northstar",
+        "-c",
+        "blue,green",
+        "npm run dev:web",
+        "node scripts/dev-stations.mjs northstar"
+      ],
+      "port": 8787,
+      "url": "http://127.0.0.1:8787"
     }
   ]
 }
