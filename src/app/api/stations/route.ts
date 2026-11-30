@@ -1,5 +1,6 @@
 import { publicStationList } from "@/lib/station-config";
 import { getStationsLive } from "@/lib/station-live";
+import { publicCacheHeaders } from "@/lib/shared-cache";
 import { isMultiStation, withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
@@ -21,10 +22,9 @@ async function handleGET(request: Request) {
       Object.entries(all).map(([id, l]) => [id, { onAir: l.onAir, listeners: l.listeners, nowPlaying: l.nowPlaying }]),
     );
   }
-  return Response.json(
-    { stations, ...(live ? { live } : {}) },
-    { headers: { "Cache-Control": "no-store", Vary: "Cookie" } },
-  );
+  // `current` závisí na stanici požadavku → Vary (Cookie vždy, X-Station při víc stanicích).
+  // Živá data jsou v paměti 8 s (station-live.ts), prohlížeči / nginx stačí 5 s.
+  return Response.json({ stations, ...(live ? { live } : {}) }, { headers: publicCacheHeaders(5, 30, "Cookie") });
 }
 
 // Každý požadavek běží v kontextu stanice (?station= / x-station / cookie) — viz src/lib/stations.ts.

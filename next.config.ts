@@ -59,12 +59,17 @@ const nextConfig: NextConfig = {
     const assetCache = [
       { key: "Cache-Control", value: "public, max-age=86400, stale-while-revalidate=604800" },
     ];
+    const immutableAsset = [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }];
     return [
       // Všechno kromě /embed: bez vložení do cizích rámů.
       { source: "/((?!embed$|embed/).*)", headers: [frameHeader, ...securityHeaders] },
       { source: "/embed/:path*", headers: securityHeaders },
       { source: "/icons/:path*", headers: assetCache },
       { source: "/brand/:path*", headers: assetCache },
+      { source: "/:file(favicon\\.ico|apple-touch-icon\\.png|apple-touch-icon-precomposed\\.png)", headers: assetCache },
+      // Adresa s ?v= (logo stanice: čas změny souboru, ikony: ruční verze) se při změně obsahu mění → immutable.
+      { source: "/icons/:path*", has: [{ type: "query", key: "v" }], headers: immutableAsset },
+      { source: "/brand/:path*", has: [{ type: "query", key: "v" }], headers: immutableAsset },
       // Víc stanic: HTML i API se liší podle cookie stanice → sdílené cache je nesmí míchat.
       ...(multiStation()
         ? [{ source: "/((?!_next/|icons/|brand/).*)", headers: [{ key: "Vary", value: "Cookie" }] }]

@@ -75,7 +75,8 @@ export function ActivitiesPanel({
       return;
     }
     try {
-      const res = await fetch("/api/radio/activities", { cache: "no-store" });
+      // Bez no-store: dva pollery na stránce (záložky + panel) sdílí HTTP cache prohlížeče (max-age 10 s).
+      const res = await fetch("/api/radio/activities");
       const data = (await res.json()) as { question?: Question | null };
       setQuestion(data.question ?? null);
       if (data.question) setMine(readMyAnswer(data.question.date));

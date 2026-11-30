@@ -1,18 +1,22 @@
-import { brokerFetch } from "@/lib/radio-broker";
+import { brokerFetch, brokerJsonCached } from "@/lib/radio-broker";
 import { createLimiter, listenerKeys } from "@/lib/listener-keys";
 import { readBodyCapped } from "@/lib/fivem-report";
+import { invalidateShared, publicCacheHeaders, stationKey } from "@/lib/shared-cache";
 import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+const ACTIVITIES_PATH = "/activities";
+
 const limited = createLimiter(6);
 
 /** Týdenní žebříček kvízu + otázka dne (když dnes zazněla). */
 async function handleGET() {
-  const res = await brokerFetch("/activities");
-  if (!res.ok) return Response.json({ board: { week: "", top: [] }, question: null });
-  return Response.json(await res.json(), { headers: { "Cache-Control": "no-store" } });
+  // Stejné pro všechny posluchače stanice → sdílet 10 s (po odpovědi se zahodí, viz POST).
+  const data = await brokerJsonCached(ACTIVITIES_PATH, 10_000);
+  if (!data) return Response.json({ board: { week: "", top: [] }, question: null }, { headers: { "Cache-Control": "no-store" } });
+  return Response.json(data, { headers: publicCacheHeaders(10, 30) });
 }
 
 /** Odpověď na otázku dne — jedna na posluchače. */
@@ -39,6 +43,7 @@ async function handlePOST(request: Request) {
     ok?: boolean;
     error?: string;
   };
+  if (res.ok && data.ok) invalidateShared(stationKey("broker", ACTIVITIES_PATH));
   return Response.json(data, { status: res.ok ? 200 : res.status });
 }
 

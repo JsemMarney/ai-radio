@@ -448,7 +448,8 @@ function ListenerTabs({ initialTab, prefix }: { initialTab: ListenerTab; prefix:
   useVisiblePoll(
     async () => {
       try {
-        const res = await fetch("/api/radio/activities", { cache: "no-store" });
+        // Bez no-store: dva pollery na stránce (záložky + panel) sdílí HTTP cache prohlížeče (max-age 10 s).
+      const res = await fetch("/api/radio/activities");
         const data = (await res.json()) as {
           question?: { read?: boolean } | null;
         };

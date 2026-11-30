@@ -6,6 +6,7 @@ import {
   recordSongRequest,
 } from "@/lib/login-rate-limit";
 import { readBodyLimited } from "@/lib/voice-notes";
+import { invalidateShared, stationKey } from "@/lib/shared-cache";
 import { withStation } from "@/lib/stations";
 
 export const runtime = "nodejs";
@@ -74,6 +75,8 @@ async function handlePOST(request: Request) {
       voiceTried?: unknown;
     };
     ok = res.ok && !!data.ok;
+    // Nové přání mění seznam přání (počet čekajících, blokace skladby) → zahodit sdílenou cache.
+    if (ok) invalidateShared(stationKey("broker", "/requests?"));
     // Pokus s hlasovkou, který došel ke zpracování (ffmpeg / fronta / strop), se počítá i při chybě.
     voiceAttempt = hasVoice && (data.voiceTried === true || res.status >= 500);
     // Engine vrací u hlasovky vlastní stav (429 fronta zpracování, 503 plná složka).

@@ -1,4 +1,4 @@
-import { brokerFetch } from "@/lib/radio-broker";
+import { brokerJsonCached } from "@/lib/radio-broker";
 import { getStationConfig } from "@/lib/station-config";
 import type { RadioNowPlaying } from "@/lib/types";
 import { stationVary, withStation } from "@/lib/stations";
@@ -56,15 +56,11 @@ async function handleGET(request: Request) {
 
   let nowPlaying: RadioNowPlaying | null = null;
   let recent: RadioNowPlaying[] = [];
-  try {
-    const res = await brokerFetch("/status");
-    if (res.ok) {
-      const data = (await res.json()) as { nowPlaying?: RadioNowPlaying | null; recentlyPlayed?: RadioNowPlaying[] };
-      nowPlaying = data.nowPlaying ?? null;
-      recent = Array.isArray(data.recentlyPlayed) ? data.recentlyPlayed : [];
-    }
-  } catch {
-    // broker nedostupný — prázdný feed
+  // Sdílený stav stanice (stejný klíč jako /api/radio/status); null = broker nedostupný → prázdný feed.
+  const data = await brokerJsonCached<{ nowPlaying?: RadioNowPlaying | null; recentlyPlayed?: RadioNowPlaying[] }>("/status", 2_000);
+  if (data) {
+    nowPlaying = data.nowPlaying ?? null;
+    recent = Array.isArray(data.recentlyPlayed) ? data.recentlyPlayed : [];
   }
 
   const entries: Entry[] = [

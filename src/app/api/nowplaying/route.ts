@@ -1,7 +1,7 @@
 import { buildNowPlayingResponse } from "@/lib/nowplaying-api";
 import { getPublicStreamUrl } from "@/lib/icecast-config";
 import { areSongRequestsEnabled } from "@/lib/song-requests";
-import { brokerFetch } from "@/lib/radio-broker";
+import { brokerJsonCached } from "@/lib/radio-broker";
 import { getStreamBitrate } from "@/lib/ffmpeg";
 import { withStation } from "@/lib/stations";
 
@@ -10,10 +10,11 @@ export const dynamic = "force-dynamic";
 
 async function handleGET(request: Request) {
   const origin = new URL(request.url).origin;
-  const res = await brokerFetch("/status");
+  // Sdílený stav stanice (2 s, stejný klíč jako /api/radio/status) — externí widgety pollují často.
+  const data = await brokerJsonCached<Record<string, unknown>>("/status", 2_000);
   const bitrateKbps = Math.floor(getStreamBitrate() / 1000);
 
-  if (!res.ok) {
+  if (!data) {
     const offline = buildNowPlayingResponse(
       {
         nowPlaying: null,
@@ -60,7 +61,6 @@ async function handleGET(request: Request) {
     });
   }
 
-  const data = (await res.json()) as Record<string, unknown>;
   const payload = buildNowPlayingResponse(
     {
       ...(data as Parameters<typeof buildNowPlayingResponse>[0]),

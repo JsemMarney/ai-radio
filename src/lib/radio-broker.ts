@@ -1,4 +1,5 @@
 import { brokerAuthHeaders } from "@/lib/broker-auth";
+import { sharedCached, stationKey } from "@/lib/shared-cache";
 import { currentStationId, stationBrokerUrl, stationStreamPort } from "@/lib/stations";
 
 let warnedRemote = false;
@@ -61,6 +62,17 @@ export async function brokerFetch(
       headers: { "Content-Type": "application/json" },
     });
   }
+}
+
+/**
+ * Veřejné čtení JSON z brokeru přes sdílenou cache webu (klíč = stanice + cesta s query).
+ * null = broker nedostupný / chyba (necacheuje se). Vrácený objekt je sdílený — NEMĚNIT, jen kopírovat.
+ */
+export function brokerJsonCached<T = unknown>(path: string, ttlMs: number): Promise<T | null> {
+  return sharedCached<T>(stationKey("broker", path), ttlMs, async () => {
+    const res = await brokerFetch(path);
+    return res.ok ? ((await res.json()) as T) : null;
+  });
 }
 
 /** Dlouhodobé spojení — stream, SSE (bez timeoutu). */

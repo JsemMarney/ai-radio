@@ -23,6 +23,7 @@
     "test:routes-d": "tsx scripts/test-routes-wave-d.ts",
     "test:station-paths": "tsx scripts/test-station-paths.ts",
     "test:library-cache": "tsx scripts/test-library-cache.ts",
+    "test:cache": "tsx scripts/test-cache-wave.ts",
     "test:file-lock": "tsx scripts/test-file-lock.ts",
     "test:push-stations": "tsx scripts/test-push-stations.ts",
     "test:intro-trim": "tsx scripts/test-intro-trim.ts",
