@@ -35,6 +35,17 @@ export const LEGACY_STATION_ID = "miss";
 export const STATION_COOKIE = "station";
 export const STATION_HEADER = "x-station";
 export const STATION_ID_RE = /^[a-z0-9-]{1,24}$/;
+/** Id stanice nesmí splynout s existující adresou webu (`/<id>/player` = přehrávač stanice). */
+export const RESERVED_STATION_IDS: ReadonlySet<string> = new Set([
+  "api", "dev", "embed", "player", "privacy", "studio", "terms", "brand", "icons", "fivem",
+]);
+
+/** Adresa `/<stanice>/zbytek` → `{ id, rest }` (jen víc stanic a platné id); jinak null. `/barz` → rest `/`. */
+export function stationFromPath(pathname: string): { id: string; rest: string } | null {
+  const m = /^\/([a-z0-9-]{1,24})(\/.*)?$/.exec(pathname);
+  if (!m || RESERVED_STATION_IDS.has(m[1]!) || !isValidStationId(m[1])) return null;
+  return { id: m[1]!, rest: m[2] || "/" };
+}
 const DEFAULT_STREAM_PORT = 8788;
 
 export type StationColors = {
@@ -312,7 +323,7 @@ function loadRegistry(): Registry {
     const s = list[i] as Record<string, unknown> | null;
     const isDefault = i === defIndex;
     const id = typeof s?.id === "string" ? s.id.trim() : "";
-    if (!s || !STATION_ID_RE.test(id) || ids.has(id)) {
+    if (!s || !STATION_ID_RE.test(id) || RESERVED_STATION_IDS.has(id) || ids.has(id)) {
       console.error(`[stations] stanice #${i + 1}: neplatné nebo duplicitní id — přeskakuji`);
       if (isDefault) return single(legacyStation());
       continue;

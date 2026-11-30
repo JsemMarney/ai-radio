@@ -22,9 +22,9 @@ export async function getSiteOrigin(): Promise<string> {
   return "http://localhost:3000";
 }
 
-/** Cesta s ?station= u ne-výchozí stanice (víc stanic); výchozí stanice = čistá cesta. */
+/** Cesta s předponou stanice u ne-výchozí stanice (víc stanic: /barz/player); výchozí stanice = čistá cesta. */
 export function stationPath(pathname: string, stationId: string): string {
-  return isMultiStation() && !isDefaultStation(stationId) ? `${pathname}?station=${encodeURIComponent(stationId)}` : pathname;
+  return isMultiStation() && !isDefaultStation(stationId) ? `/${encodeURIComponent(stationId)}${pathname}` : pathname;
 }
 
 /** OG obrázek 1200×630: public/brand/<id>/og.png (miss: public/brand/og.png), jinak výchozí. */

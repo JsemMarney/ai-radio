@@ -61,7 +61,7 @@ export function takeResumeAfterSwitch(stationId: string | null): boolean {
  * Přepne stanici: uloží cookie (POST /api/station), zastaví přehrávání a načte stránku znovu.
  * `resume` = posluchač právě poslouchal → nová stanice po načtení rovnou pokračuje (viz výše).
  */
-export async function switchStation(id: string, options: { resume?: boolean } = {}): Promise<boolean> {
+export async function switchStation(id: string, options: { resume?: boolean; defaultId?: string } = {}): Promise<boolean> {
   try {
     const res = await fetch("/api/station", {
       method: "POST",
@@ -92,6 +92,10 @@ export async function switchStation(id: string, options: { resume?: boolean } = 
   }
   const url = new URL(window.location.href);
   url.searchParams.delete("station");
+  // Adresa nese stanici (/barz/player) → přejít na stejnou stránku nové stanice (výchozí bez předpony).
+  const cur = document.documentElement.dataset.station ?? "";
+  const rest = cur && (url.pathname === `/${cur}` || url.pathname.startsWith(`/${cur}/`)) ? url.pathname.slice(cur.length + 1) || "/" : url.pathname;
+  url.pathname = options.defaultId && id !== options.defaultId ? `/${id}${rest === "/" ? "" : rest}` : rest;
   window.location.replace(url.toString());
   return true;
 }

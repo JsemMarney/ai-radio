@@ -11,7 +11,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const urls = [`${origin}/player`];
   if (isMultiStation()) {
     const def = defaultStation().id;
-    for (const s of listStations()) if (s.id !== def) urls.push(`${origin}/player?station=${encodeURIComponent(s.id)}`);
+    for (const s of listStations()) if (s.id !== def) urls.push(`${origin}/${encodeURIComponent(s.id)}/player`);
   }
   urls.push(`${origin}/privacy`, `${origin}/terms`);
   return urls.map((url) => ({ url }));

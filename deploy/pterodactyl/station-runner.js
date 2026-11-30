@@ -22,6 +22,8 @@ const http = require("node:http");
 const path = require("node:path");
 
 const STATION_ID_RE = /^[a-z0-9-]{1,24}$/;
+// Stejný seznam jako RESERVED_STATION_IDS v src/lib/stations.ts (shodu hlídá scripts/test-cleanup-wave-f.ts).
+const RESERVED_STATION_IDS = new Set(["api", "dev", "embed", "player", "privacy", "studio", "terms", "brand", "icons", "fivem"]);
 const DEFAULT_STREAM_PORT = 8788;
 
 const envKey = (id) => id.toUpperCase().replace(/-/g, "_");
@@ -77,7 +79,7 @@ function parseStationList(raw, env = process.env, log = () => {}) {
       : STATION_ID_RE.test(id)
         ? portOf(env[`RADIO_STREAM_PORT_${envKey(id)}`]) ?? portOf(s && s.streamPort)
         : null;
-    if (!STATION_ID_RE.test(id) || ids.has(id) || !dirsOk || port == null || ports.has(port)) {
+    if (!STATION_ID_RE.test(id) || RESERVED_STATION_IDS.has(id) || ids.has(id) || !dirsOk || port == null || ports.has(port)) {
       log(`Stanice #${i + 1} (${id || "bez id"}) má vadné id / cesty / port — přeskakuji.`);
       if (isDefault) return single();
       continue;

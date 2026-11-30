@@ -12,14 +12,14 @@ export const dynamic = "force-dynamic";
 function manifestFor(stationId: string): MetadataRoute.Manifest {
   const station = getStationConfig(stationId);
   if (!isDefaultStation(station.id)) {
-    const q = `?station=${encodeURIComponent(station.id)}`;
+    const base = `/${encodeURIComponent(station.id)}/player`;
     const icons = stationIcons(station.id);
     return {
       name: station.name,
       short_name: station.shortName,
       description: station.description,
-      id: `/player${q}`,
-      start_url: `/player${q}`,
+      id: base,
+      start_url: base,
       scope: "/",
       display: "standalone",
       orientation: "portrait",

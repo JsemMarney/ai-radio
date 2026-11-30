@@ -17,7 +17,7 @@ async function handleGET(request: Request) {
   const station = currentStationId();
   const foreign = isMultiStation() && !isDefaultStation(station);
   const withFormat = (u: string) => {
-    const withSt = foreign ? `${u}${u.includes("?") ? "&" : "?"}station=${encodeURIComponent(station)}` : u;
+    const withSt = foreign ? `/${encodeURIComponent(station)}${u}` : u;
     return aac ? `${withSt}${withSt.includes("?") ? "&" : "?"}format=${fmt}` : withSt;
   };
 

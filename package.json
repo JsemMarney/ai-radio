@@ -21,6 +21,7 @@
     "test:client-e": "tsx scripts/test-client-wave-e.ts",
     "test:stations": "tsx scripts/test-stations.ts",
     "test:routes-d": "tsx scripts/test-routes-wave-d.ts",
+    "test:station-paths": "tsx scripts/test-station-paths.ts",
     "test:library-cache": "tsx scripts/test-library-cache.ts",
     "test:file-lock": "tsx scripts/test-file-lock.ts",
     "test:push-stations": "tsx scripts/test-push-stations.ts",

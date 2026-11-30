@@ -87,7 +87,7 @@ export function StationSwitcher({
     const resume = isAnyAudioPlaying();
     setBusy(true);
     setFailed(false);
-    const ok = await switchStation(id, { resume });
+    const ok = await switchStation(id, { resume, defaultId: stations[0]?.id });
     if (!ok) {
       setBusy(false);
       setFailed(true);

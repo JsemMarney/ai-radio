@@ -141,6 +141,8 @@ export function PlayerClient({
   // Při mluvení i při jinglu (stinger) se ukazuje jméno stanice a moderátor; skladba se přepne až po dohrání jinglu.
   const onBreak = talking || segment === "stinger";
   const [copied, setCopied] = useState(false);
+  // Víc stanic: ne-výchozí stanice má adresu /<id>/player (výchozí zůstává /player).
+  const prefix = stations.length > 1 && stations[0]?.id !== station.id ? `/${station.id}` : "";
 
   const onAir = broadcasting && stationOnline;
   const tint = useCoverTint(onBreak ? null : nowPlaying?.thumbnail);
@@ -206,9 +208,8 @@ export function PlayerClient({
   })();
 
   async function copyShareUrl() {
-    // Odkaz na tuto stanici: výchozí = čistý /player, ostatní /player?station=<id>.
-    const param = document.documentElement.dataset.stationParam;
-    const url = `${window.location.origin}/player${param ? `?station=${encodeURIComponent(param)}` : ""}`;
+    // Odkaz na tuto stanici: výchozí = čistý /player, ostatní /<id>/player.
+    const url = `${window.location.origin}${prefix}/player`;
     // Mobil (a prohlížeče s Web Share): nativní sdílení; zrušení uživatelem nekopíruje.
     // Na počítači (myš) zůstává kopírování odkazu jako dřív.
     if (typeof navigator.share === "function" && window.matchMedia("(pointer: coarse)").matches) {
@@ -335,7 +336,7 @@ export function PlayerClient({
             <RecentlyPlayed tracks={history} />
           </Card>
           <Card fill className="order-1 md:order-2">
-            <ListenerTabs initialTab={initialTab} />
+            <ListenerTabs initialTab={initialTab} prefix={prefix} />
           </Card>
         </div>
       </main>
@@ -439,7 +440,7 @@ function RecentlyPlayed({ tracks }: { tracks: Parameters<typeof ProgramLog>[0]["
 }
 
 /** Všechno, co posluchač může poslat do studia — v jedné kartě se záložkami (každá má adresu). */
-function ListenerTabs({ initialTab }: { initialTab: ListenerTab }) {
+function ListenerTabs({ initialTab, prefix }: { initialTab: ListenerTab; prefix: string }) {
   const { quiz } = useRadio();
   // Záložka „Kvíz a otázka dne“ je vidět jen ve chvíli, kdy je co dělat: běží kvíz, nebo je dnešní
   // otázka dne vyhlášená a ještě nepřečtená,. Jinak by posluchače zbytečně lákala do prázdna.
@@ -470,14 +471,15 @@ function ListenerTabs({ initialTab }: { initialTab: ListenerTab }) {
   usePreloadTabs(quizVisible);
   const setTab = useCallback((next: ListenerTab) => {
     setTabState(next);
-    const path = playerPath(next);
+    const path = prefix + playerPath(next);
     if (window.location.pathname !== path) window.history.pushState(null, "", path);
-  }, []);
+  }, [prefix]);
   useEffect(() => {
-    const onPop = () => setTabState(listenerTabFromPath(window.location.pathname));
+    const onPop = () =>
+      setTabState(listenerTabFromPath(prefix && window.location.pathname.startsWith(prefix) ? window.location.pathname.slice(prefix.length) : window.location.pathname));
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  }, [prefix]);
   return (
     <section className="flex min-h-0 flex-col md:h-full">
       <div
@@ -497,7 +499,7 @@ function ListenerTabs({ initialTab }: { initialTab: ListenerTab }) {
         {tabs.map(({ tab: value, label, short }) => (
           <a
             key={value}
-            href={playerPath(value)}
+            href={prefix + playerPath(value)}
             role="tab"
             aria-selected={tab === value}
             onClick={(e) => {
